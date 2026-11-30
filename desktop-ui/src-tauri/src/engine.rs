@@ -1639,7 +1639,10 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
     let supports_ranges = d.supports_ranges;
     let request_headers = Arc::new(d.request_headers.clone());
     let mut next_index: usize = 0;
-    let mut set: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    // Each task hands back its cell, so a connection the server refused can
+    // leave its range behind for a healthy connection to adopt (#74).
+    let mut set: tokio::task::JoinSet<(Arc<SegCell>, Result<(), String>)> =
+        tokio::task::JoinSet::new();
     let spawn_worker = {
         let client = ctx.client.clone();
         let url = d.url.clone();
@@ -1652,10 +1655,11 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
         } else {
             None
         };
-        move |set: &mut tokio::task::JoinSet<Result<(), String>>,
+        move |set: &mut tokio::task::JoinSet<(Arc<SegCell>, Result<(), String>)>,
               cell: Arc<SegCell>,
               index: usize| {
             let token = token.clone();
+            let own = cell.clone();
             let fut = download_segment(
                 client.clone(),
                 url.clone(),
@@ -1671,11 +1675,16 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
             );
             set.spawn(async move {
                 let res = fut.await;
-                if res.is_err() {
-                    // Abort siblings; user-cancel is distinguished later.
-                    token.cancel();
+                if let Err(e) = &res {
+                    // A disk or protocol failure dooms every connection, so
+                    // abort siblings (user-cancel is distinguished later). A
+                    // refused or dropped connection only retires itself: the
+                    // monitor decides whether the others can carry on.
+                    if !is_connection_error(e) {
+                        token.cancel();
+                    }
                 }
-                res
+                (own, res)
             });
         }
     };
@@ -1703,22 +1712,62 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
     let mut speed_ema: f64 = 0.0;
     let mut tick_n: u32 = 0;
     let mut first_err: Option<String> = None;
+    // Ranges whose connection the server refused or dropped (#74): file hosts
+    // often allow one or two connections per user and cut the rest off. They
+    // stay in the table with their progress and are adopted, whole, by the
+    // next connection that finishes. `limit` drops to the number of
+    // connections still alive, so splitting never reopens what was refused.
+    let mut orphans: Vec<Arc<SegCell>> = Vec::new();
+    let mut limit = wanted.max(1);
+    let mut last_conn_err: Option<String> = None;
+    let unfinished = |c: &SegCell| {
+        c.start + c.downloaded.load(Ordering::Relaxed) <= c.end.load(Ordering::Relaxed)
+    };
 
     loop {
         tokio::select! {
             joined = set.join_next() => match joined {
                 None => break,
-                Some(Ok(Ok(()))) => {
+                Some(Ok((_, Ok(())))) => {
                     if splittable && first_err.is_none() && !fail_cancel.is_cancelled() {
-                        if let Some(cell) = try_split(&table) {
-                            spawn_worker(&mut set, cell, next_index);
-                            next_index += 1;
+                        // An orphaned range first, then a fresh split if the
+                        // server has shown it tolerates this many connections.
+                        let mut adopted = false;
+                        while let Some(cell) = orphans.pop() {
+                            if unfinished(&cell) {
+                                spawn_worker(&mut set, cell, next_index);
+                                next_index += 1;
+                                adopted = true;
+                                break;
+                            }
+                        }
+                        if !adopted && set.len() < limit {
+                            if let Some(cell) = try_split(&table) {
+                                spawn_worker(&mut set, cell, next_index);
+                                next_index += 1;
+                            }
                         }
                     }
                 }
-                Some(Ok(Err(e))) => {
-                    if first_err.is_none() {
+                Some(Ok((cell, Err(e)))) => {
+                    if splittable
+                        && first_err.is_none()
+                        && is_connection_error(&e)
+                        && !set.is_empty()
+                        && !fail_cancel.is_cancelled()
+                    {
+                        limit = set.len().max(1);
+                        crate::diag::log(&format!(
+                            "connection retired id={} live={} limit={limit} error={}",
+                            d.id,
+                            set.len(),
+                            crate::diag::redact(&e)
+                        ));
+                        orphans.push(cell);
+                        last_conn_err = Some(e);
+                    } else if first_err.is_none() {
                         first_err = Some(e);
+                        fail_cancel.cancel();
                     }
                 }
                 Some(Err(e)) => {
@@ -1768,6 +1817,11 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
     }
     if let Some(e) = first_err {
         return Err(e);
+    }
+    // Every connection ended but a refused range was never adopted: report
+    // the refusal rather than finalizing a file with a hole in it.
+    if orphans.iter().any(|c| unfinished(c)) {
+        return Err(last_conn_err.unwrap_or_else(|| "connections refused".into()));
     }
 
     // A no-range server may have served a different byte count than the
@@ -2040,6 +2094,15 @@ type SegTable = Arc<Mutex<Vec<Arc<SegCell>>>>;
 /// lifetime - bounds the persisted layout and the UI. Re-splitting stops on
 /// its own long before this (remainders drop under 2×MIN_SEGMENT_BYTES).
 const MAX_TOTAL_SEGMENTS: usize = 128;
+
+/// A segment error that is about this one connection (the server refused it,
+/// throttled it to a stall, or dropped it), as opposed to the disk or a
+/// protocol problem that would fail every connection the same way. Connection
+/// errors carry download_segment's "segment N: " prefix; of those, a failed
+/// flush is the disk and an ignored Range header is the server for everyone.
+fn is_connection_error(e: &str) -> bool {
+    e.starts_with("segment ") && !e.contains("flush failed") && !e.contains("ignored range")
+}
 
 fn unfinished_count(table: &SegTable) -> usize {
     table
@@ -2750,6 +2813,21 @@ mod tests {
     #[test]
     fn unknown_queue_move_is_rejected() {
         assert!(queue_target(1, 3, "sideways").is_err());
+    }
+
+    #[test]
+    fn refused_connections_retire_but_disk_errors_fail() {
+        // #74: a host that refuses extra connections, throttles one to a
+        // stall, or cuts it off must not fail the whole download.
+        assert!(is_connection_error("segment 3: HTTP status server error (503 Service Unavailable) for url (x)"));
+        assert!(is_connection_error("segment 1: HTTP status client error (429 Too Many Requests) for url (x)"));
+        assert!(is_connection_error("segment 5: connection stalled"));
+        assert!(is_connection_error("segment 0: connection closed early"));
+        // Everyone would hit these the same way: fail fast as before.
+        assert!(!is_connection_error("segment 2: flush failed: disk full"));
+        assert!(!is_connection_error("segment 2: server ignored range request"));
+        assert!(!is_connection_error("cannot open file: access denied"));
+        assert!(!is_connection_error("write failed: disk full"));
     }
 
     #[test]

@@ -10,7 +10,9 @@
 //
 // Build first:  cd src-tauri; cargo build --features crash-test
 // Run:          node scripts/crash-resume-test.mjs [--kills 8] [--size-mb 256]
-//               [--rate-mb 6] [--exe path] [--seed n]
+//               [--rate-mb 6] [--exe path] [--seed n] [--flaky-if-range]
+//               [--max-conns n]
+// #74 check:    --kills 0 --max-conns 2 --size-mb 256 --rate-mb 2
 // Quit any running Apex first: single-instance would hand the test off to it.
 
 import { createServer } from "node:http";
@@ -34,6 +36,13 @@ const args = Object.fromEntries(
 const FLAKY = process.argv.includes("--flaky-if-range");
 let flakyAnswers = 0;
 let fromZero = 0;
+// --max-conns N: like a file host's free tier (#74), serve at most N data
+// connections at once and answer any extra one with 503. Apex must drop the
+// refused connections and finish on the ones that work. Combine with
+// --kills 0 for a plain run; kills still work on top of it.
+const MAX_CONNS = args["max-conns"] ? Number(args["max-conns"]) : 0;
+let activeConns = 0;
+let refused = 0;
 const KILLS = Number(args.kills ?? 8);
 const SIZE = Number(args["size-mb"] ?? 256) * 1024 * 1024;
 const RATE = Number(args["rate-mb"] ?? 6) * 1024 * 1024; // bytes/s, all connections
@@ -99,9 +108,19 @@ const server = createServer(async (req, res) => {
     ETag: ETAG,
   };
   if (partial) headers["Content-Range"] = `bytes ${start}-${end}/${SIZE}`;
+  // Probes and 1-byte checks never count against the host's connection cap.
+  const counted = MAX_CONNS > 0 && req.method !== "HEAD" && end - start > 0;
+  if (counted && activeConns >= MAX_CONNS) {
+    refused++;
+    return res.writeHead(503, { "Retry-After": "5" }).end("Too many connections");
+  }
   res.writeHead(partial ? 206 : 200, headers);
   if (req.method === "HEAD") return res.end();
   let closed = false;
+  if (counted) {
+    activeConns++;
+    res.once("close", () => activeConns--);
+  }
   res.on("close", () => (closed = true));
   let off = start;
   while (off <= end && !closed) {
@@ -175,7 +194,11 @@ async function main() {
 
   const fail = (msg) => { console.error(`FAIL: ${msg}\nwork dir kept: ${work}`); process.exit(1); };
   if (!existsSync(target)) fail("the download never completed");
-  if (kills === 0) fail("no kill landed mid-download; lower --rate-mb or raise --size-mb");
+  if (kills === 0 && KILLS > 0) fail("no kill landed mid-download; lower --rate-mb or raise --size-mb");
+  if (MAX_CONNS > 0) {
+    console.log(`connection cap ${MAX_CONNS}: ${refused} extra connections refused with 503`);
+    if (refused === 0) fail("the connection cap was never exercised");
+  }
   const leftovers = readdirSync(out).filter((f) => f.endsWith(".adm"));
   if (leftovers.length) fail(`temp file left behind: ${leftovers.join(", ")}`);
   if (statSync(target).size !== SIZE) fail(`size ${statSync(target).size}, expected ${SIZE}`);
