@@ -12,7 +12,7 @@
 // Run:          node scripts/crash-resume-test.mjs [--kills 8] [--size-mb 256]
 //               [--rate-mb 6] [--exe path] [--seed n] [--flaky-if-range]
 //               [--max-conns n]
-// #74 check:    --kills 0 --max-conns 2 --size-mb 256 --rate-mb 2
+// #74 check:    --kills 0 --max-conns 2 --size-mb 256 --rate-mb 2 [--second]
 // Quit any running Apex first: single-instance would hand the test off to it.
 
 import { createServer } from "node:http";
@@ -43,6 +43,11 @@ let fromZero = 0;
 const MAX_CONNS = args["max-conns"] ? Number(args["max-conns"]) : 0;
 let activeConns = 0;
 let refused = 0;
+// --second (with --max-conns): after the file completes, download it again
+// from the same host under another URL. Apex should remember the host's
+// limit and start the second one at that many connections, so it is
+// (almost) never refused.
+const SECOND = process.argv.includes("--second");
 const KILLS = Number(args.kills ?? 8);
 const SIZE = Number(args["size-mb"] ?? 256) * 1024 * 1024;
 const RATE = Number(args["rate-mb"] ?? 6) * 1024 * 1024; // bytes/s, all connections
@@ -169,7 +174,8 @@ async function main() {
   writeFileSync(join(work, "portable"), "");
   const out = join(work, "out");
   const target = join(out, "blob.bin");
-  const env = { ...process.env, APEX_CRASH_TEST_URL: url, APEX_CRASH_TEST_DIR: out };
+  const urls = SECOND ? `${url} ${url}?second` : url;
+  const env = { ...process.env, APEX_CRASH_TEST_URL: urls, APEX_CRASH_TEST_DIR: out };
   const launch = () => spawn(exe, ["--minimized"], { env, stdio: "ignore" });
 
   let kills = 0;
@@ -188,6 +194,13 @@ async function main() {
   const child = launch();
   const deadline = Date.now() + (SIZE / RATE) * 1000 * 3 + 60_000;
   while (!existsSync(target) && Date.now() < deadline) await sleep(250);
+  const refusedFirst = refused;
+  let second = null;
+  if (SECOND && existsSync(target)) {
+    const until = Date.now() + (SIZE / RATE) * 1000 * 3 + 60_000;
+    const done2 = () => readdirSync(out).find((f) => f !== "blob.bin" && !f.endsWith(".adm"));
+    while (!(second = done2()) && Date.now() < until) await sleep(250);
+  }
   await sleep(1000); // let the completion write settle
   killTree(child);
   server.close();
@@ -198,6 +211,14 @@ async function main() {
   if (MAX_CONNS > 0) {
     console.log(`connection cap ${MAX_CONNS}: ${refused} extra connections refused with 503`);
     if (refused === 0) fail("the connection cap was never exercised");
+  }
+  if (SECOND) {
+    if (!second) fail("the second download never completed");
+    const again = refused - refusedFirst;
+    console.log(`second download from the same host: ${again} connections refused`);
+    if (again > 2) fail(`the host limit was not remembered: ${again} refusals on the second download`);
+    if (statSync(join(out, second)).size !== SIZE) fail("second file has the wrong size");
+    if ((await sha256File(join(out, second))) !== want) fail("second file SHA-256 mismatch");
   }
   const leftovers = readdirSync(out).filter((f) => f.endsWith(".adm"));
   if (leftovers.length) fail(`temp file left behind: ${leftovers.join(", ")}`);

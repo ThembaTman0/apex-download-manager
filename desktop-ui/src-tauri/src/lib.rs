@@ -353,23 +353,31 @@ pub(crate) fn data_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Str
 /// Drives the kill-and-resume test (scripts/crash-resume-test.mjs): the first
 /// start adds the test URL, every later start resumes it, exactly like a user
 /// pressing Resume after a crash. Compiled only with `--features crash-test`.
+/// Several space-separated URLs run one after another, each started once
+/// the previous one completes (the host-limit memory test needs that order).
 #[cfg(feature = "crash-test")]
-fn crash_test_hook(mgr: &DownloadManager) {
-    let Ok(url) = std::env::var("APEX_CRASH_TEST_URL") else { return };
+fn crash_test_hook(app: tauri::AppHandle) {
+    let Ok(urls) = std::env::var("APEX_CRASH_TEST_URL") else { return };
     let dir = std::env::var("APEX_CRASH_TEST_DIR").ok();
-    let existing = mgr
-        .list()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|d| d.url == url);
-    let result = match existing {
-        Some(d) if d.status == models::DownloadStatus::Completed => Ok(()),
-        Some(d) => mgr.resume(&d.id),
-        None => mgr.add(url, dir, None, Vec::new()).map(|_| ()),
-    };
-    if let Err(e) = result {
-        eprintln!("crash-test hook: {e}");
-    }
+    let urls: Vec<String> = urls.split_whitespace().map(str::to_string).collect();
+    std::thread::spawn(move || {
+        for url in urls {
+            let mgr = app.state::<DownloadManager>();
+            let find = || mgr.list().unwrap_or_default().into_iter().find(|d| d.url == url);
+            let result = match find() {
+                Some(d) if d.status == models::DownloadStatus::Completed => Ok(()),
+                Some(d) => mgr.resume(&d.id),
+                None => mgr.add(url.clone(), dir.clone(), None, Vec::new()).map(|_| ()),
+            };
+            if let Err(e) = result {
+                eprintln!("crash-test hook: {e}");
+                return;
+            }
+            while !find().is_some_and(|d| d.status == models::DownloadStatus::Completed) {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -439,7 +447,7 @@ pub fn run() {
             app.state::<DownloadManager>().apply_scheduler_limit();
 
             #[cfg(feature = "crash-test")]
-            crash_test_hook(&app.state::<DownloadManager>());
+            crash_test_hook(app.handle().clone());
 
             // Keep the OS launch-at-sign-in entry in sync with the setting -
             // also repairs the registry path after the app moves or updates.

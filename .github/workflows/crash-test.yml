@@ -64,7 +64,8 @@ jobs:
 
       # A file host that serves only 2 connections at once and answers the rest
       # with 503 (#74). Long enough (about 2 minutes) that refused connections
-      # outlast every retry: before the fix the whole download failed.
+      # outlast every retry: before the fix the whole download failed. A second
+      # download from the same host must start at the learned limit.
       - name: Same, against a host that refuses extra connections
         working-directory: desktop-ui
-        run: node scripts/crash-resume-test.mjs --kills 0 --max-conns 2 --size-mb 256 --rate-mb 2
+        run: node scripts/crash-resume-test.mjs --kills 0 --max-conns 2 --size-mb 256 --rate-mb 2 --second

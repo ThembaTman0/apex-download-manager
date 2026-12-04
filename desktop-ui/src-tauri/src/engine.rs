@@ -1623,6 +1623,13 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
     ));
     let splittable = d.supports_ranges && d.size_bytes > 0;
     let wanted = ctx.settings.lock().unwrap().segments_per_download.clamp(1, 32) as usize;
+    // A host that refused extra connections recently gets only what it
+    // allowed, instead of every download re-learning the limit (#74).
+    let remembered = host_cap(&host);
+    let wanted = remembered.map_or(wanted, |cap| wanted.min(cap));
+    if let Some(cap) = remembered {
+        crate::diag::log(&format!("host limit id={} host={host} connections={cap}", d.id));
+    }
 
     // A resumed download may have only a couple of unfinished segments left;
     // split until every allowed connection has work, so the tail gets the
@@ -1650,6 +1657,7 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
         let limiter = ctx.limiter.clone();
         let task_limiter = ctx.task_limiter.clone();
         let token = fail_cancel.clone();
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let if_range = if trust_if_range {
             d.etag.clone().or_else(|| d.last_modified.clone())
         } else {
@@ -1660,6 +1668,8 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
               index: usize| {
             let token = token.clone();
             let own = cell.clone();
+            let live = live.clone();
+            live.fetch_add(1, Ordering::SeqCst);
             let fut = download_segment(
                 client.clone(),
                 url.clone(),
@@ -1672,9 +1682,11 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
                 supports_ranges,
                 if_range.clone(),
                 request_headers.clone(),
+                live.clone(),
             );
             set.spawn(async move {
                 let res = fut.await;
+                live.fetch_sub(1, Ordering::SeqCst);
                 if let Err(e) = &res {
                     // A disk or protocol failure dooms every connection, so
                     // abort siblings (user-cancel is distinguished later). A
@@ -1688,6 +1700,12 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
             });
         }
     };
+    // Ranges waiting for a connection: those the server refused or dropped
+    // (#74), and those beyond a remembered host limit. File hosts often allow
+    // one or two connections per user and cut the rest off. They stay in the
+    // table with their progress and are adopted, whole, by the next
+    // connection that finishes.
+    let mut orphans: Vec<Arc<SegCell>> = Vec::new();
     {
         let cells: Vec<Arc<SegCell>> = table.lock().unwrap().iter().cloned().collect();
         for cell in cells {
@@ -1697,9 +1715,14 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
             if finished {
                 continue; // resumed segment already complete
             }
+            if splittable && set.len() >= wanted {
+                orphans.push(cell);
+                continue;
+            }
             spawn_worker(&mut set, cell, next_index);
             next_index += 1;
         }
+        orphans.reverse(); // adopted with pop(): keep file order
     }
 
     // 4. Monitor progress until every connection settles. Each finished
@@ -1712,12 +1735,8 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
     let mut speed_ema: f64 = 0.0;
     let mut tick_n: u32 = 0;
     let mut first_err: Option<String> = None;
-    // Ranges whose connection the server refused or dropped (#74): file hosts
-    // often allow one or two connections per user and cut the rest off. They
-    // stay in the table with their progress and are adopted, whole, by the
-    // next connection that finishes. `limit` drops to the number of
-    // connections still alive, so splitting never reopens what was refused.
-    let mut orphans: Vec<Arc<SegCell>> = Vec::new();
+    // `limit` drops to the number of connections still alive when one is
+    // refused, so splitting never reopens what was refused.
     let mut limit = wanted.max(1);
     let mut last_conn_err: Option<String> = None;
     let unfinished = |c: &SegCell| {
@@ -1757,6 +1776,7 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
                         && !fail_cancel.is_cancelled()
                     {
                         limit = set.len().max(1);
+                        remember_host_cap(&host, limit);
                         crate::diag::log(&format!(
                             "connection retired id={} live={} limit={limit} error={}",
                             d.id,
@@ -1925,6 +1945,43 @@ fn carry_headers(
             !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("referer")
         })
         .collect()
+}
+
+/// How long a host's refused-connection limit is remembered (in memory
+/// only, never saved): long enough to cover a batch of downloads from one
+/// file host, short enough that a lifted limit is picked up again.
+const HOST_CAP_TTL: Duration = Duration::from_secs(60 * 60);
+
+static HOST_CAPS: std::sync::LazyLock<Mutex<HashMap<String, (usize, Instant)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Connections a host allowed when it last refused extra ones, if recent.
+fn host_cap(host: &str) -> Option<usize> {
+    if host.is_empty() {
+        return None;
+    }
+    let mut caps = HOST_CAPS.lock().unwrap();
+    match caps.get(host) {
+        Some(&(n, at)) if at.elapsed() < HOST_CAP_TTL => Some(n),
+        Some(_) => {
+            caps.remove(host);
+            None
+        }
+        None => None,
+    }
+}
+
+fn remember_host_cap(host: &str, n: usize) {
+    if !host.is_empty() {
+        HOST_CAPS.lock().unwrap().insert(host.to_string(), (n.max(1), Instant::now()));
+    }
+}
+
+/// Seconds form of `Retry-After`, clamped to 1-60 s so a hostile or
+/// confused server can't park a connection for hours. The HTTP-date form is
+/// rare on 503/429 and falls back to the normal backoff.
+fn parse_retry_after(v: &str) -> Option<Duration> {
+    v.trim().parse::<u64>().ok().map(|s| Duration::from_secs(s.clamp(1, 60)))
 }
 
 /// Lowercased host of a URL, or None if it will not parse.
@@ -2247,6 +2304,8 @@ async fn download_segment(
     supports_ranges: bool,
     if_range: Option<String>,
     request_headers: Arc<Vec<(String, String)>>,
+    // Connections of this download currently running, this one included.
+    live: Arc<std::sync::atomic::AtomicUsize>,
 ) -> Result<(), String> {
     // The owned range can shrink while this runs (re-splitting donates this
     // segment's tail to a freed connection), so the target length is re-read
@@ -2265,6 +2324,8 @@ async fn download_segment(
     }
 
     let mut attempts: u32 = 0;
+    // Set when a 503/429 said how long to wait; replaces the backoff once.
+    let mut server_wait: Option<Duration> = None;
     'attempt: loop {
         if token.is_cancelled() {
             return Ok(());
@@ -2278,7 +2339,9 @@ async fn download_segment(
         if attempts > 0 {
             tokio::select! {
                 _ = token.cancelled() => return Ok(()),
-                _ = tokio::time::sleep(Duration::from_secs(2u64.pow(attempts.min(4)))) => {}
+                _ = tokio::time::sleep(server_wait.take().unwrap_or_else(|| {
+                    Duration::from_secs(2u64.pow(attempts.min(4)))
+                })) => {}
             }
         }
         attempts += 1;
@@ -2307,6 +2370,24 @@ async fn download_segment(
             _ = token.cancelled() => return Ok(()),
             r = req.send() => r,
         };
+        if let Ok(r) = &resp {
+            let s = r.status();
+            if s == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                || s == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                // Refused while other connections are downloading: the host
+                // caps connections (#74). Retire now so the monitor learns
+                // the limit, rather than knocking until a slot frees up.
+                if supports_ranges && live.load(Ordering::SeqCst) > 1 {
+                    return Err(format!("segment {index}: connection refused ({s})"));
+                }
+                server_wait = r
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_retry_after);
+            }
+        }
         let mut resp = match resp.and_then(|r| r.error_for_status()) {
             Ok(r) => r,
             Err(e) => {
@@ -2813,6 +2894,27 @@ mod tests {
     #[test]
     fn unknown_queue_move_is_rejected() {
         assert!(queue_target(1, 3, "sideways").is_err());
+    }
+
+    #[test]
+    fn retry_after_seconds_are_clamped_and_dates_ignored() {
+        assert_eq!(parse_retry_after("5"), Some(Duration::from_secs(5)));
+        assert_eq!(parse_retry_after(" 0 "), Some(Duration::from_secs(1)));
+        assert_eq!(parse_retry_after("86400"), Some(Duration::from_secs(60)));
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+        assert_eq!(parse_retry_after("-3"), None);
+    }
+
+    #[test]
+    fn host_limit_is_remembered_per_host() {
+        assert_eq!(host_cap("caps-test-a.example"), None);
+        remember_host_cap("caps-test-a.example", 2);
+        assert_eq!(host_cap("caps-test-a.example"), Some(2));
+        assert_eq!(host_cap("caps-test-b.example"), None);
+        remember_host_cap("caps-test-a.example", 0);
+        assert_eq!(host_cap("caps-test-a.example"), Some(1));
+        remember_host_cap("", 2);
+        assert_eq!(host_cap(""), None);
     }
 
     #[test]
