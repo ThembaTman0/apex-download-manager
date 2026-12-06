@@ -87,6 +87,19 @@ export const PHASES: Phase[] = [
     ],
   },
   {
+    id: "1.2.4",
+    title: "1.2.4",
+    when: "December",
+    status: "next",
+    summary: "Works with file hosts that limit connections.",
+    items: [
+      { text: "Keep going when a host refuses extra connections", tag: "#74" },
+      { text: "Remember each host's limit for the next download" },
+      { text: "Wait as long as a busy server asks before retrying" },
+      { text: "Show the server's limit in Properties" },
+    ],
+  },
+  {
     id: "december",
     title: "Launch prep",
     when: "December",
