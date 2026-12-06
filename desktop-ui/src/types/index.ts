@@ -37,6 +37,8 @@ export interface Download {
   videoFormat?: string;
   /** Live per-connection layout; grows while re-splitting is active. */
   segmentStates?: Segment[];
+  /** Connections the server allows when it refused extra ones (live only). */
+  hostLimit?: number;
   /** Position in the waiting queue; null until the download is reordered. */
   queueOrder: number | null;
 }

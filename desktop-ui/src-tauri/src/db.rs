@@ -308,6 +308,7 @@ fn row_to_download(row: &rusqlite::Row) -> rusqlite::Result<Download> {
         last_modified: row.get("last_modified")?,
         segment_states,
         request_headers,
+        host_limit: None,
         queue_order: row.get("queue_order")?,
         subtitle_lang: row.get("subtitle_lang")?,
     })

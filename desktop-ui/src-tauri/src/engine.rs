@@ -334,6 +334,7 @@ impl DownloadManager {
             last_modified: None,
             segment_states: Vec::new(),
             request_headers,
+            host_limit: None,
             // Unordered until the user moves it: new arrivals fall in behind
             // whatever is already waiting, by creation time.
             queue_order: None,
@@ -399,6 +400,7 @@ impl DownloadManager {
             last_modified: None,
             segment_states: Vec::new(),
             request_headers,
+            host_limit: None,
             queue_order: None,
         };
         self.db.lock().unwrap().upsert_download(&d)?;
@@ -1626,6 +1628,7 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
     // A host that refused extra connections recently gets only what it
     // allowed, instead of every download re-learning the limit (#74).
     let remembered = host_cap(&host);
+    d.host_limit = remembered.filter(|&cap| cap < wanted).map(|cap| cap as u32);
     let wanted = remembered.map_or(wanted, |cap| wanted.min(cap));
     if let Some(cap) = remembered {
         crate::diag::log(&format!("host limit id={} host={host} connections={cap}", d.id));
@@ -1777,6 +1780,7 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
                     {
                         limit = set.len().max(1);
                         remember_host_cap(&host, limit);
+                        d.host_limit = Some(limit as u32);
                         crate::diag::log(&format!(
                             "connection retired id={} live={} limit={limit} error={}",
                             d.id,
@@ -2784,6 +2788,7 @@ mod tests {
             last_modified: date.map(Into::into),
             segment_states: Vec::new(),
             request_headers: Vec::new(),
+            host_limit: None,
             queue_order: None,
             subtitle_lang: None,
         }

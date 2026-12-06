@@ -109,6 +109,11 @@ pub struct Download {
     /// secrets - kept out of every UI payload via skip.
     #[serde(skip)]
     pub request_headers: Vec<(String, String)>,
+    /// Connections the server allowed when it refused extra ones (#74), so
+    /// the UI can say why fewer are running than the setting asks for. Live
+    /// only: never stored, and cleared each time the download starts.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none", default)]
+    pub host_limit: Option<u32>,
 }
 
 pub fn default_kind() -> String {

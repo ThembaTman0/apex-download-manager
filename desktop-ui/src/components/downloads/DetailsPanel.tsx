@@ -113,6 +113,14 @@ export function DetailsPanel() {
                   When a connection finishes, it takes over half of the largest
                   piece still left, so the end of the file doesn't crawl.
                 </p>
+                {download.hostLimit != null && download.status !== "completed" && (
+                  <p className="text-[10px] text-ink-muted mt-1.5 leading-relaxed">
+                    This server allows {download.hostLimit}{" "}
+                    {download.hostLimit === 1 ? "connection" : "connections"} at a
+                    time, so Apex uses {download.hostLimit === 1 ? "one" : "that many"}{" "}
+                    and the rest of the file waits its turn.
+                  </p>
+                )}
               </section>
             )}
 
@@ -132,6 +140,9 @@ export function DetailsPanel() {
             <Row label="Connections">
               {download.segments} {download.supportsRanges ? "(resumable)" : "(no resume support)"}
             </Row>
+            {download.hostLimit != null && (
+              <Row label="Server limit">{download.hostLimit} at a time</Row>
+            )}
             <SpeedLimitRow id={download.id} limit={download.speedLimitKbps} />
             <Row label="Added">{download.createdAt.toLocaleString()}</Row>
 

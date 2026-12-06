@@ -33,6 +33,7 @@ type RawDemoDownload = {
   speedLimitKbps: number;
   error?: string | null;
   segmentStates?: DemoSegment[];
+  hostLimit?: number;
 };
 
 type DemoSegment = { start: number; end: number; downloaded: number };
@@ -78,6 +79,8 @@ const demoDownloads: RawDemoDownload[] = [
     id: "demo-2",
     name: "course-videos-part-04.mkv",
     url: "https://cdn.example.com/course/course-videos-part-04.mkv",
+    // A file host that allows only 2 connections (#74): shows the hint.
+    hostLimit: 2,
     type: "MKV",
     sizeBytes: Math.round(0.87 * GB),
     downloadedBytes: Math.round(0.87 * GB * 0.31),

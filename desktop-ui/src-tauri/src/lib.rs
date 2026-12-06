@@ -718,6 +718,7 @@ mod tests {
             last_modified: None,
             segment_states: Vec::new(),
             request_headers: Vec::new(),
+            host_limit: None,
             queue_order: None,
             subtitle_lang: None,
         }
