@@ -22,7 +22,7 @@ export type Phase = {
   items: Item[];
 };
 
-export const UPDATED = "1 December 2026";
+export const UPDATED = "7 December 2026";
 
 export const PHASES: Phase[] = [
   {
@@ -89,14 +89,14 @@ export const PHASES: Phase[] = [
   {
     id: "1.2.4",
     title: "1.2.4",
-    when: "December",
-    status: "next",
+    when: "7 Dec 2026",
+    status: "shipped",
     summary: "Works with file hosts that limit connections.",
     items: [
-      { text: "Keep going when a host refuses extra connections", tag: "#74" },
-      { text: "Remember each host's limit for the next download" },
-      { text: "Wait as long as a busy server asks before retrying" },
-      { text: "Show the server's limit in Properties" },
+      { text: "Keep going when a host refuses extra connections", tag: "#74", done: true },
+      { text: "Remember each host's limit for the next download", done: true },
+      { text: "Wait as long as a busy server asks before retrying", done: true },
+      { text: "Show the server's limit in Properties", done: true },
     ],
   },
   {
