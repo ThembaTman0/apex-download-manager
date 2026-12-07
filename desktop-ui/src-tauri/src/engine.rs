@@ -962,6 +962,19 @@ impl DownloadManager {
         self.resume(id)
     }
 
+    /// Resume every download `pick` selects, in queue order (#75): the
+    /// user's manual order first, then oldest added first, the same order
+    /// the queue itself runs in. Each resume takes a free slot or queues, so
+    /// going newest-first would let the latest additions jump the line.
+    pub fn resume_where(&self, pick: impl Fn(&Download) -> bool) -> Result<(), String> {
+        let mut list: Vec<Download> = self.list()?.into_iter().filter(|d| pick(d)).collect();
+        list.sort_by_key(queue_key);
+        for d in list {
+            let _ = self.resume(&d.id);
+        }
+        Ok(())
+    }
+
     pub fn resume(&self, id: &str) -> Result<(), String> {
         let d = self
             .db
@@ -1625,11 +1638,13 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
     ));
     let splittable = d.supports_ranges && d.size_bytes > 0;
     let wanted = ctx.settings.lock().unwrap().segments_per_download.clamp(1, 32) as usize;
-    // A host that refused extra connections recently gets only what it
-    // allowed, instead of every download re-learning the limit (#74).
+    // A host that refused extra connections recently gets what it allowed
+    // plus one probe connection (#74). If the host has lifted its limit the
+    // probe succeeds and splitting carries on upward; if not, it is refused
+    // once and retires, which is cheap.
     let remembered = host_cap(&host);
     d.host_limit = remembered.filter(|&cap| cap < wanted).map(|cap| cap as u32);
-    let wanted = remembered.map_or(wanted, |cap| wanted.min(cap));
+    let wanted = remembered.map_or(wanted, |cap| wanted.min(cap + 1));
     if let Some(cap) = remembered {
         crate::diag::log(&format!("host limit id={} host={host} connections={cap}", d.id));
     }
@@ -1779,8 +1794,14 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
                         && !fail_cancel.is_cancelled()
                     {
                         limit = set.len().max(1);
-                        remember_host_cap(&host, limit);
-                        d.host_limit = Some(limit as u32);
+                        // Only a real "too many connections" answer is
+                        // remembered for the host. A dropped or stalled
+                        // connection may be the user's own network, and must
+                        // not slow the site down beyond this download.
+                        if is_refusal(&e) {
+                            remember_host_cap(&host, limit);
+                            d.host_limit = Some(limit as u32);
+                        }
                         crate::diag::log(&format!(
                             "connection retired id={} live={} limit={limit} error={}",
                             d.id,
@@ -1988,6 +2009,12 @@ fn parse_retry_after(v: &str) -> Option<Duration> {
     v.trim().parse::<u64>().ok().map(|s| Duration::from_secs(s.clamp(1, 60)))
 }
 
+/// Sort key matching the queue's SQL order:
+/// `COALESCE(queue_order, created_at) ASC, created_at ASC`.
+fn queue_key(d: &Download) -> (i64, i64) {
+    (d.queue_order.unwrap_or(d.created_at), d.created_at)
+}
+
 /// Lowercased host of a URL, or None if it will not parse.
 fn host_of(url: &str) -> Option<String> {
     reqwest::Url::parse(url)
@@ -2161,6 +2188,12 @@ const MAX_TOTAL_SEGMENTS: usize = 128;
 /// protocol problem that would fail every connection the same way. Connection
 /// errors carry download_segment's "segment N: " prefix; of those, a failed
 /// flush is the disk and an ignored Range header is the server for everyone.
+/// A server's explicit "too many connections / come back later" answer, as
+/// opposed to a connection that dropped or stalled on the way.
+fn is_refusal(e: &str) -> bool {
+    e.contains("503 Service Unavailable") || e.contains("429 Too Many Requests")
+}
+
 fn is_connection_error(e: &str) -> bool {
     e.starts_with("segment ") && !e.contains("flush failed") && !e.contains("ignored range")
 }
@@ -2908,6 +2941,32 @@ mod tests {
         assert_eq!(parse_retry_after("86400"), Some(Duration::from_secs(60)));
         assert_eq!(parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
         assert_eq!(parse_retry_after("-3"), None);
+    }
+
+    #[test]
+    fn only_server_refusals_count_as_refusals() {
+        assert!(is_refusal("segment 3: connection refused (503 Service Unavailable)"));
+        assert!(is_refusal(
+            "segment 1: HTTP status client error (429 Too Many Requests) for url (x)"
+        ));
+        assert!(!is_refusal("segment 2: connection stalled"));
+        assert!(!is_refusal("segment 4: error decoding response body"));
+        assert!(!is_refusal("segment 5: HTTP status server error (500 Internal Server Error)"));
+    }
+
+    #[test]
+    fn resume_order_follows_the_queue() {
+        let mk = |id: &str, created: i64, order: Option<i64>| {
+            let mut d = resumable(1, None, None);
+            d.id = id.into();
+            d.created_at = created;
+            d.queue_order = order;
+            d
+        };
+        let mut v = vec![mk("new", 300, None), mk("old", 100, None), mk("mid", 200, None)];
+        v.sort_by_key(queue_key);
+        let ids: Vec<&str> = v.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["old", "mid", "new"]);
     }
 
     #[test]
