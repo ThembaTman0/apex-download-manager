@@ -25,9 +25,9 @@ export function Toolbar() {
     searchQuery,
     setSearchQuery,
     pauseDownload,
-    resumeDownload,
     pauseAll,
     resumeAll,
+    resumeDownloads,
     setAddDialogOpen,
     setVideoDialogOpen,
     setDeleteDialogOpen,
@@ -95,7 +95,7 @@ export function Toolbar() {
         icon={Play}
         label="Resume"
         disabled={!hasSelection}
-        onClick={() => selected.forEach(resumeDownload)}
+        onClick={() => void resumeDownloads(selected)}
       />
       <GhostButton
         icon={Pause}

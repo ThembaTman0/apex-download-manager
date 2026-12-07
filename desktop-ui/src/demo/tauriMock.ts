@@ -471,6 +471,16 @@ if (!("__TAURI_INTERNALS__" in window)) {
         }
       }
     },
+    resume_downloads: (a) => {
+      for (const id of (a?.ids as string[] | undefined) ?? []) {
+        const d = state.get(id);
+        if (d && (d.status === "paused" || d.status === "failed")) {
+          d.status = "downloading";
+          d.error = null;
+          touch(d);
+        }
+      }
+    },
     resume_all: () => {
       for (const d of state.values()) {
         if (d.status === "paused" || d.status === "failed") {

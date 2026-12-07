@@ -305,15 +305,22 @@ pub async fn pause_all(mgr: State<'_, DownloadManager>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn resume_all(mgr: State<'_, DownloadManager>) -> Result<(), String> {
-    for d in mgr.list()? {
-        if matches!(
+    mgr.resume_where(|d| {
+        matches!(
             d.status,
             crate::models::DownloadStatus::Paused | crate::models::DownloadStatus::Failed
-        ) {
-            let _ = mgr.resume(&d.id);
-        }
-    }
-    Ok(())
+        )
+    })
+}
+
+/// Resume a selection of downloads in queue order (#75), rather than in
+/// whatever order the clicks or the selection happened to list them.
+#[tauri::command]
+pub async fn resume_downloads(
+    mgr: State<'_, DownloadManager>,
+    ids: Vec<String>,
+) -> Result<(), String> {
+    mgr.resume_where(|d| ids.contains(&d.id))
 }
 
 /// Ids of completed downloads whose file is gone while its folder still
@@ -344,12 +351,7 @@ pub fn updater_enabled() -> bool {
 /// un-pausing the downloads they stopped on purpose.
 #[tauri::command]
 pub async fn retry_failed(mgr: State<'_, DownloadManager>) -> Result<(), String> {
-    for d in mgr.list()? {
-        if d.status == crate::models::DownloadStatus::Failed {
-            let _ = mgr.resume(&d.id);
-        }
-    }
-    Ok(())
+    mgr.resume_where(|d| d.status == crate::models::DownloadStatus::Failed)
 }
 
 #[tauri::command]

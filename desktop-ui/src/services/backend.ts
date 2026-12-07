@@ -87,6 +87,8 @@ export const backend = {
     invoke<void>("remove_download", { id, deleteFile }),
   pauseAll: () => invoke<void>("pause_all"),
   resumeAll: () => invoke<void>("resume_all"),
+  /** Resume several downloads in queue order, not click order (#75). */
+  resumeDownloads: (ids: string[]) => invoke<void>("resume_downloads", { ids }),
   retryFailed: () => invoke<void>("retry_failed"),
   missingFiles: () => invoke<string[]>("missing_files"),
   updaterEnabled: () => invoke<boolean>("updater_enabled"),

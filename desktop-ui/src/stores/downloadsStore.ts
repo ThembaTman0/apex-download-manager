@@ -91,6 +91,8 @@ interface DownloadsState {
   removeDownloads: (ids: string[], deleteFile: boolean) => Promise<void>;
   pauseAll: () => Promise<void>;
   resumeAll: () => Promise<void>;
+  /** Resume a selection in queue order (#75). */
+  resumeDownloads: (ids: string[]) => Promise<void>;
   retryFailed: () => Promise<void>;
   /** Completed downloads whose file is gone (#33). */
   missingIds: string[];
@@ -369,6 +371,15 @@ export const useDownloadsStore = create<DownloadsState>((set, get) => ({
   resumeAll: async () => {
     try {
       await backend.resumeAll();
+    } catch (e) {
+      set({ lastError: String(e) });
+    }
+  },
+
+  resumeDownloads: async (ids) => {
+    if (ids.length === 0) return;
+    try {
+      await backend.resumeDownloads(ids);
     } catch (e) {
       set({ lastError: String(e) });
     }

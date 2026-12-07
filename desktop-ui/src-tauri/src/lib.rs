@@ -497,17 +497,13 @@ pub fn run() {
                             }
                         }
                         "resume_all" => {
-                            if let Ok(list) = mgr.list() {
-                                for d in list {
-                                    if matches!(
-                                        d.status,
-                                        models::DownloadStatus::Paused
-                                            | models::DownloadStatus::Failed
-                                    ) {
-                                        let _ = mgr.resume(&d.id);
-                                    }
-                                }
-                            }
+                            let _ = mgr.resume_where(|d| {
+                                matches!(
+                                    d.status,
+                                    models::DownloadStatus::Paused
+                                        | models::DownloadStatus::Failed
+                                )
+                            });
                         }
                         "quit" => app.exit(0),
                         _ => {}
@@ -632,6 +628,7 @@ pub fn run() {
             commands::remove_download,
             commands::pause_all,
             commands::resume_all,
+            commands::resume_downloads,
             commands::retry_failed,
             commands::missing_files,
             commands::updater_enabled,

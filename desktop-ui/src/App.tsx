@@ -151,13 +151,16 @@ export default function App() {
         s.setDeleteDialogOpen(true);
       } else if (e.key === " " && selected.length > 0) {
         e.preventDefault();
+        const toResume: string[] = [];
         for (const d of selected) {
           if (d.status === "downloading" || d.status === "queued") {
             s.pauseDownload(d.id);
           } else if (d.status === "paused" || d.status === "failed") {
-            s.resumeDownload(d.id);
+            toResume.push(d.id);
           }
         }
+        // One call, so the engine starts them in queue order (#75).
+        void s.resumeDownloads(toResume);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
         e.preventDefault();
         s.selectAll();
