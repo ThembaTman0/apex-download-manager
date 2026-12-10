@@ -16,22 +16,19 @@
   <a href="https://apexdownloadmanager.com/">Website</a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/ThembaTman0/apex-download-manager/stargazers"><img src="https://img.shields.io/github/stars/ThembaTman0/apex-download-manager?style=social" alt="Star Apex on GitHub"></a><br>
-  <sub>⭐ Find Apex useful? A star helps other people find it. Apex has no ads and no marketing budget.</sub>
-</p>
-
 Apex splits every download across up to 32 connections, resumes from the exact
 byte after a pause, a reboot or a dropped connection, and takes over downloads
 from your browser. A native Rust engine in a small Tauri app: no Electron, no
 Java. The Windows installer is about 4 MB. GPL v3.
+
+Local-only: no accounts, no telemetry, nothing leaves your machine.
 
 | | Apex | IDM |
 | --- | --- | --- |
 | Price | **Free** | Paid, after a 30-day trial |
 | Open source | **Yes** (GPL v3) | No |
 | Runs on | **Windows and Linux** | Windows |
-| Browser extension reading your pages | **Can't**: it has no content scripts | Reads every page to add its buttons |
+| Browser extension reading your pages | **Never**: it has no content scripts | Reads every page to add its buttons |
 | Ads, sign-up, telemetry | **None** | Registration reminders |
 | Resume after a reboot | Yes, checked against the server's ETag | Yes |
 | Video grabbing | yt-dlp, with the full YouTube quality list | Built in |
@@ -103,6 +100,9 @@ Each release also lists `SHA256SUMS-windows.txt` and `SHA256SUMS-linux.txt`.
   scheduled downloads keep their time and start on their own
 - Resume integrity: `ETag`/`If-Range` validation prevents silently corrupted files
 - Automatic retry with backoff on stalls and dropped connections
+- Works with file hosts that limit connections: when a server refuses extra
+  connections, Apex carries on with the ones it allows, remembers the limit
+  for the next download, and waits as long as a busy server asks
 - Refresh an expired link: paste a fresh address (right-click → Refresh
   Address…) and the download carries on from the bytes already on disk
 - Download queue with a concurrency limit and global speed limiting
@@ -134,8 +134,7 @@ Each release also lists `SHA256SUMS-windows.txt` and `SHA256SUMS-linux.txt`.
 - Every completed file is tagged with Mark-of-the-Web so Windows SmartScreen
   and Defender scan it like a browser download
 - Built-in SHA-256 checksum verification against publisher-provided hashes
-- The extension has **no content scripts**: it cannot read or change your pages.
-  It asks for site access only to pass a download's cookies to Apex and, on
+- The extension has **no content scripts** and never reads page content. It asks for site access only to pass a download's cookies to Apex and, on
   Firefox and Edge, to spot video stream addresses. It talks only to Apex on
   your own machine
 - Local-only: no accounts, no telemetry, nothing leaves your machine
@@ -143,7 +142,7 @@ Each release also lists `SHA256SUMS-windows.txt` and `SHA256SUMS-linux.txt`.
 **Interface**
 - Minimal dark UI: dashboard with live speed chart, filterable download list,
   per-download properties panel with live segment view
-- Keyboard-first: `Ctrl+N` new download, `Ctrl+F` search, `Space` pause/resume,
+- Keyboard-first: `Ctrl+K` command palette, `Ctrl+N` new download, `Ctrl+F` search, `Space` pause/resume,
   `Del` delete, `Enter` open
 - Global shortcuts that work from any app (off by default): `Ctrl+Shift+Alt+P`
   pauses everything and resumes it again, `Ctrl+Shift+Alt+A` opens Add URL
@@ -224,9 +223,12 @@ alternatives were turned down. The short version:
 - [x] Package managers: Scoop (own bucket), winget, Chocolatey
 - [x] Linux build: AppImage and .deb (thanks to [@YofaGh](https://github.com/YofaGh) for testing, [#1](https://github.com/ThembaTman0/apex-download-manager/issues/1))
 - [x] Refresh Address for expired links, completion sound, global shortcuts
-- [ ] Portable zip for Windows
-- [ ] Settings grouped into categories
-- [ ] Arch Linux package ([#55](https://github.com/ThembaTman0/apex-download-manager/pull/55))
+- [x] Portable zip for Windows
+- [x] Settings grouped into categories, with search
+- [x] Command palette (`Ctrl+K`)
+- [x] File hosts that limit connections ([#74](https://github.com/ThembaTman0/apex-download-manager/issues/74))
+- [ ] Multi-mirror downloads: one file from several mirrors at once ([#59](https://github.com/ThembaTman0/apex-download-manager/issues/59))
+- [ ] Arch Linux package ([#62](https://github.com/ThembaTman0/apex-download-manager/issues/62))
 
 ## Contributing
 
@@ -238,7 +240,9 @@ and [SECURITY.md](SECURITY.md) for reporting a security problem.
 
 Apex is free and built by one person. If it saves you time:
 
-- ⭐ **Star this repo** - it is the main way other people find Apex.
+- ⭐ **Star this repo** - it is the main way other people find Apex, which has
+  no ads and no marketing budget.
+  [![Star Apex on GitHub](https://img.shields.io/github/stars/ThembaTman0/apex-download-manager?style=social)](https://github.com/ThembaTman0/apex-download-manager/stargazers)
 - ☕ **[Buy me a coffee on Ko-fi](https://ko-fi.com/thembatman0)** - support goes towards a code-signing certificate, so Windows stops warning on install.
 - 🐛 **[Report a bug or request a feature](https://github.com/ThembaTman0/apex-download-manager/issues)**.
 
