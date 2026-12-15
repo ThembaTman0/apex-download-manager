@@ -462,6 +462,11 @@ function TableRow({
     editDownloadUrl,
     moveInQueue,
   } = useDownloadsStore();
+  // Finished, but the file was moved or deleted since (#33): offer getting it
+  // back instead of opening or deleting a file that isn't there.
+  const missing = useDownloadsStore(
+    (s) => d.status === "completed" && s.missingIds.includes(d.id)
+  );
 
   const canPause = d.status === "downloading" || d.status === "queued";
   const canResume = d.status === "paused" || d.status === "failed";
@@ -511,12 +516,20 @@ function TableRow({
           // field Refresh Address opens) instead of returning it to the row.
           onCloseAutoFocus={(e) => e.preventDefault()}
           className="z-50 min-w-[190px] rounded-xl bg-raised border border-white/[0.08] shadow-2xl shadow-black/50 p-1.5 text-sm">
-          <MenuItem
-            icon={ExternalLink}
-            label="Open"
-            disabled={d.status !== "completed"}
-            onSelect={() => openFile(d.id)}
-          />
+          {missing ? (
+            <MenuItem
+              icon={RotateCcw}
+              label="Download Again"
+              onSelect={() => restartDownload(d.id)}
+            />
+          ) : (
+            <MenuItem
+              icon={ExternalLink}
+              label="Open"
+              disabled={d.status !== "completed"}
+              onSelect={() => openFile(d.id)}
+            />
+          )}
           <MenuItem
             icon={FolderOpen}
             label="Show in Folder"
@@ -581,6 +594,7 @@ function TableRow({
           {canResume && (
             <MenuItem icon={Play} label="Resume" onSelect={() => resumeDownload(d.id)} />
           )}
+          {!missing && (
           <MenuItem
             icon={RotateCcw}
             label="Restart"
@@ -594,19 +608,22 @@ function TableRow({
               restartDownload(d.id);
             }}
           />
+          )}
           <Separator />
           <MenuItem
             icon={Trash2}
-            label="Remove"
+            label={missing ? "Remove from List" : "Remove"}
             danger
             onSelect={() => removeDownloads([d.id], false)}
           />
-          <MenuItem
-            icon={Trash2}
-            label="Remove + Delete File"
-            danger
-            onSelect={() => removeDownloads([d.id], true)}
-          />
+          {!missing && (
+            <MenuItem
+              icon={Trash2}
+              label="Remove + Delete File"
+              danger
+              onSelect={() => removeDownloads([d.id], true)}
+            />
+          )}
         </ContextMenu.Content>
       </ContextMenu.Portal>
     </ContextMenu.Root>
