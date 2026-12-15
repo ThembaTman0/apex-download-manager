@@ -22,7 +22,7 @@ export type Phase = {
   items: Item[];
 };
 
-export const UPDATED = "7 December 2026";
+export const UPDATED = "15 December 2026";
 
 export const PHASES: Phase[] = [
   {
@@ -97,6 +97,20 @@ export const PHASES: Phase[] = [
       { text: "Remember each host's limit for the next download", done: true },
       { text: "Wait as long as a busy server asks before retrying", done: true },
       { text: "Show the server's limit in Properties", done: true },
+    ],
+  },
+  {
+    id: "1.2.5",
+    title: "1.2.5",
+    when: "December",
+    status: "next",
+    summary: "Small things that add up.",
+    items: [
+      { text: "Resume in queue order", tag: "#75", done: true },
+      { text: "Learn a host's limit only from real refusals", tag: "#74", done: true },
+      { text: "Small files stay in the browser", done: true },
+      { text: "Download Again for a missing file", done: true },
+      { text: "Shift+click range selection and window zoom", done: true },
     ],
   },
   {
