@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { AlertTriangle, X } from "lucide-react";
 import { Sidebar } from "@/components/layout/Sidebar";
@@ -24,6 +24,13 @@ import { useDownloadsStore } from "@/stores/downloadsStore";
 // Square corners are the native look on Linux anyway.
 const ROUNDED_WINDOW = !navigator.userAgent.includes("Linux");
 
+/** How long the error toast stays once you've had it in view: time to read
+ *  it (about 5 words a second plus a beat), between 8 and 15 seconds. */
+function errorToastMs(message: string): number {
+  const words = message.trim().split(/\s+/).length;
+  return Math.min(15_000, Math.max(8_000, 7_000 + words * 200));
+}
+
 const pageMap: Record<string, React.ReactNode> = {
   dashboard: <DashboardPage />,
   downloads: <DownloadsPage />,
@@ -35,6 +42,29 @@ export default function App() {
   const init = useDownloadsStore((s) => s.init);
   const lastError = useDownloadsStore((s) => s.lastError);
   const setLastError = useDownloadsStore((s) => s.setLastError);
+  // The error toast hides itself once you've had time to read it. Time only
+  // counts while Apex is in front and neither the pointer nor the keyboard
+  // focus is on the toast, so an error raised in the background still waits
+  // for you, and one you're reading never vanishes under you.
+  const [errorHovered, setErrorHovered] = useState(false);
+  const [errorFocused, setErrorFocused] = useState(false);
+  const errorHeldRef = useRef(false);
+  errorHeldRef.current = errorHovered || errorFocused;
+  useEffect(() => {
+    // A toast that vanished under the pointer or focus fires no leave/blur.
+    setErrorHovered(false);
+    setErrorFocused(false);
+    if (!lastError) return;
+    const limit = errorToastMs(lastError);
+    let seen = 0;
+    const t = setInterval(() => {
+      if (document.hasFocus() && !document.hidden && !errorHeldRef.current) {
+        seen += 500;
+        if (seen >= limit) setLastError(null);
+      }
+    }, 500);
+    return () => clearInterval(t);
+  }, [lastError, setLastError]);
   const [updateVersion, setUpdateVersion] = useState<string | null>(null);
   const [updateNote, setUpdateNote] = useState<string | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
@@ -297,6 +327,10 @@ export default function App() {
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 20 }}
+            onMouseEnter={() => setErrorHovered(true)}
+            onMouseLeave={() => setErrorHovered(false)}
+            onFocus={() => setErrorFocused(true)}
+            onBlur={() => setErrorFocused(false)}
             className="fixed bottom-16 right-10 z-50 max-w-sm rounded-xl bg-raised border border-error/30 shadow-2xl shadow-black/50 px-4 py-3 flex items-start gap-2.5"
           >
             <AlertTriangle className="w-4 h-4 text-error-soft shrink-0 mt-0.5" />
