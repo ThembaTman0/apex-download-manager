@@ -301,6 +301,27 @@ async fn handle_conn(mut stream: TcpStream, app: AppHandle) -> std::io::Result<(
                 })
                 .collect();
 
+            // A small file is quicker in the browser than through a prompt.
+            // Any non-2xx makes the extension restart the download there,
+            // so this works with extensions already installed. Only for
+            // automatic captures, which carry the browser's file name: the
+            // "Download with Apex" menu sends none, and an explicit choice
+            // must never bounce back to the browser.
+            let automatic = req.file_name.as_deref().is_some_and(|n| !n.is_empty());
+            if automatic && settings.capture_min_kb > 0 {
+                if let Some(size) = mgr.capture_size(&req.url, &request_headers).await {
+                    if size < settings.capture_min_kb.saturating_mul(1024) {
+                        return respond(
+                            &mut stream,
+                            422,
+                            r#"{"ok":false,"error":"small file, left to the browser"}"#,
+                            cors,
+                        )
+                        .await;
+                    }
+                }
+            }
+
             // Repeat of a download we already have? Actively-running dupes
             // are acknowledged without a second prompt (the file is on its
             // way); completed ones fall through to a prompt below - even for
@@ -522,6 +543,7 @@ async fn respond(
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
+        422 => "Unprocessable Content",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",

@@ -22,6 +22,7 @@ import {
   ListX,
   Copy,
   Download,
+  FileDown,
   FolderOpen,
   FolderTree,
   Gauge,
@@ -538,6 +539,26 @@ export function SettingsPage() {
               Show a progress window when a captured download or video starts
             </span>
           </label>
+        </Field>
+
+        <Field
+          icon={FileDown}
+          label="Small files"
+          hint="Leaves smaller downloads to the browser, which saves them faster than an approval prompt. Download with Apex from the right-click menu always uses Apex"
+        >
+          <select
+            value={form.captureMinKb}
+            disabled={!form.captureEnabled}
+            onChange={(e) => update({ captureMinKb: Number(e.target.value) })}
+            className="w-full bg-white/[0.04] border border-white/[0.08] rounded-lg text-sm text-ink px-3 py-2.5 outline-none focus:border-accent/50 transition-colors [color-scheme:dark] disabled:opacity-40"
+          >
+            <option value={0} className="bg-raised text-ink">Capture every download</option>
+            <option value={512} className="bg-raised text-ink">Leave files under 512 KB to the browser</option>
+            <option value={1024} className="bg-raised text-ink">Leave files under 1 MB to the browser</option>
+            <option value={2048} className="bg-raised text-ink">Leave files under 2 MB to the browser</option>
+            <option value={5120} className="bg-raised text-ink">Leave files under 5 MB to the browser</option>
+            <option value={10240} className="bg-raised text-ink">Leave files under 10 MB to the browser</option>
+          </select>
         </Field>
 
         {form.captureAllowedHosts.length > 0 && (

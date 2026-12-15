@@ -79,6 +79,8 @@ export interface Settings {
   captureAllowedHosts: string[];
   /** Open the small progress window when a browser capture starts. */
   showProgressWindow: boolean;
+  /** Captures smaller than this (KB) are left to the browser; 0 = take all. */
+  captureMinKb: number;
   /** Launch Apex hidden in the tray when the user signs in. */
   launchAtStartup: boolean;
   /** Bandwidth scheduler: full speed in the off-peak window, capped outside. */

@@ -199,6 +199,7 @@ const demoSettings = {
   captureToken: "demo",
   captureAllowedHosts: [],
   showProgressWindow: true,
+  captureMinKb: 2048,
   launchAtStartup: false,
   schedulerEnabled: false,
   offpeakStartMin: 23 * 60,

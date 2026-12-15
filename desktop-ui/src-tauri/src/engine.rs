@@ -823,6 +823,18 @@ impl DownloadManager {
         });
     }
 
+    /// A capture's size, if the server says so within a few seconds: used to
+    /// leave small files to the browser. None when unknown or slow, in which
+    /// case the capture goes ahead as usual.
+    pub async fn capture_size(&self, url: &str, headers: &[(String, String)]) -> Option<u64> {
+        let client = self.client.lock().unwrap().clone();
+        match tokio::time::timeout(Duration::from_secs(4), probe_url(&client, url, headers)).await
+        {
+            Ok(Ok(p)) if p.size > 0 => Some(p.size),
+            _ => None,
+        }
+    }
+
     /// Captures currently waiting for approval, in arrival order.
     pub fn list_pending_captures(&self) -> Vec<CaptureView> {
         let mut list = self.pending_captures.lock().unwrap();
