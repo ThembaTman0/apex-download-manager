@@ -297,14 +297,14 @@ export default function App() {
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 20 }}
-            className="fixed bottom-10 right-4 z-50 max-w-sm rounded-xl bg-raised border border-error/30 shadow-2xl shadow-black/50 p-3 flex items-start gap-2.5"
+            className="fixed bottom-16 right-10 z-50 max-w-sm rounded-xl bg-raised border border-error/30 shadow-2xl shadow-black/50 px-4 py-3 flex items-start gap-2.5"
           >
             <AlertTriangle className="w-4 h-4 text-error-soft shrink-0 mt-0.5" />
-            <p className="text-xs text-ink-mid break-all flex-1">{lastError}</p>
+            <p className="text-xs text-ink-mid break-words flex-1">{lastError}</p>
             <button
               onClick={() => setLastError(null)}
               aria-label="Dismiss error"
-              className="text-ink-muted hover:text-ink transition-colors shrink-0"
+              className="p-1.5 -m-1.5 rounded-md text-ink-muted hover:text-ink hover:bg-white/[0.06] transition-colors shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
