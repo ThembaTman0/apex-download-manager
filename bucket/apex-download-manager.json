@@ -1,5 +1,5 @@
 {
-    "version": "1.2.4",
+    "version": "1.2.5",
     "description": "Fast, open-source download manager with parallel connections, resumable downloads and browser capture.",
     "homepage": "https://apexdownloadmanager.com/",
     "license": "GPL-3.0-or-later",
@@ -9,8 +9,8 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/ThembaTman0/apex-download-manager-releases/releases/download/v1.2.4/Apex.Download.Manager_1.2.4_x64_en-US.msi",
-            "hash": "e00da652462ba6ffd98b3b59ffb3a512afb1c7ec972001507f3448e0402a88b2"
+            "url": "https://github.com/ThembaTman0/apex-download-manager-releases/releases/download/v1.2.5/Apex.Download.Manager_1.2.5_x64_en-US.msi",
+            "hash": "48a998e9f4fcca51755bb8e3ecf23aab13a065278dd4d6e5ed2001ff252f8076"
         }
     },
     "extract_dir": "PFiles\\Apex Download Manager",
