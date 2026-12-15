@@ -24,6 +24,10 @@ import { useDownloadsStore } from "@/stores/downloadsStore";
 // Square corners are the native look on Linux anyway.
 const ROUNDED_WINDOW = !navigator.userAgent.includes("Linux");
 
+/** Window zoom levels for Ctrl + / Ctrl -, remembered across restarts. */
+const ZOOM_STEPS = [0.8, 0.9, 1, 1.1, 1.25, 1.5];
+const ZOOM_KEY = "apex-zoom";
+
 /** How long the error toast stays once you've had it in view: time to read
  *  it (about 5 words a second plus a beat), between 8 and 15 seconds. */
 function errorToastMs(message: string): number {
@@ -65,6 +69,32 @@ export default function App() {
     }, 500);
     return () => clearInterval(t);
   }, [lastError, setLastError]);
+  // Ctrl + / Ctrl - zoom the whole window, Ctrl 0 resets; remembered.
+  useEffect(() => {
+    const apply = (z: number) =>
+      import("@tauri-apps/api/webview")
+        .then(({ getCurrentWebview }) => getCurrentWebview().setZoom(z))
+        .catch(() => {});
+    const saved = Number(localStorage.getItem(ZOOM_KEY));
+    let level = ZOOM_STEPS.includes(saved) ? saved : 1;
+    if (level !== 1) apply(level);
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const i = ZOOM_STEPS.indexOf(level);
+      let next = level;
+      if (e.key === "=" || e.key === "+") next = ZOOM_STEPS[Math.min(i + 1, ZOOM_STEPS.length - 1)];
+      else if (e.key === "-" || e.key === "_") next = ZOOM_STEPS[Math.max(i - 1, 0)];
+      else if (e.key === "0") next = 1;
+      else return;
+      e.preventDefault();
+      if (next === level) return;
+      level = next;
+      localStorage.setItem(ZOOM_KEY, String(level));
+      apply(level);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const [updateVersion, setUpdateVersion] = useState<string | null>(null);
   const [updateNote, setUpdateNote] = useState<string | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
