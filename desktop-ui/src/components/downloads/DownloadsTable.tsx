@@ -325,6 +325,24 @@ export function DownloadsTable() {
     return () => window.removeEventListener("keydown", onKey);
   }, [rows, virtualizer]);
 
+  // A plain click toggles one row; Shift+click adds every row between the
+  // last clicked (or arrow-keyed) row and this one, in the visible order.
+  const onRowClick = (id: string, shift: boolean) => {
+    const s = useDownloadsStore.getState();
+    const order = rows.map((r) => r.original.id);
+    const from = keyboardAnchor.current ? order.indexOf(keyboardAnchor.current) : -1;
+    const to = order.indexOf(id);
+    if (shift && from !== -1 && to !== -1) {
+      const next = new Set(s.selectedIds);
+      const [lo, hi] = from < to ? [from, to] : [to, from];
+      for (let i = lo; i <= hi; i++) next.add(order[i]);
+      useDownloadsStore.setState({ selectedIds: next });
+    } else {
+      s.toggleSelect(id);
+    }
+    keyboardAnchor.current = id;
+  };
+
   const virtualRows = virtualizer.getVirtualItems();
   const paddingTop = virtualRows.length > 0 ? virtualRows[0].start : 0;
   const paddingBottom =
@@ -387,6 +405,7 @@ export function DownloadsTable() {
                 index={vRow.index}
                 queuePos={queuePositions.get(row.original.id)}
                 queueLength={queueLength}
+                onRowClick={onRowClick}
               />
             );
           })}
@@ -416,6 +435,7 @@ interface RowProps {
   /** Zero-based place in the queue; undefined when the row is not waiting. */
   queuePos?: number;
   queueLength: number;
+  onRowClick: (id: string, shift: boolean) => void;
 }
 
 function TableRow({
@@ -425,10 +445,10 @@ function TableRow({
   index,
   queuePos,
   queueLength,
+  onRowClick,
 }: RowProps) {
   const d = row.original;
   const {
-    toggleSelect,
     pauseDownload,
     resumeDownload,
     restartDownload,
@@ -460,7 +480,11 @@ function TableRow({
           ref={measureRef}
           data-index={index}
           aria-selected={selected}
-          onClick={() => toggleSelect(d.id)}
+          onClick={(e) => onRowClick(d.id, e.shiftKey)}
+          // Shift+click would otherwise also highlight the text in between.
+          onMouseDown={(e) => {
+            if (e.shiftKey) e.preventDefault();
+          }}
           onDoubleClick={() => {
             if (d.status === "completed") openFile(d.id);
             else setDetailsId(d.id);
