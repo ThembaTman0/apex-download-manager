@@ -115,12 +115,24 @@ export function ProgressPopup() {
 
   // Nothing left to watch: close a while after the last one finishes, or
   // right away if every row was removed.
+  // When every row completed and Windows will show a "Download complete"
+  // toast, close at once: the toast lands in this same corner, and leaving
+  // the window up stacks the two. A failure gets no toast, so it stays.
+  const [toasts, setToasts] = useState(false);
+  useEffect(() => {
+    backend
+      .getSettings()
+      .then((s) => setToasts(s.notifyOnComplete))
+      .catch(() => {});
+  }, []);
   const allDone = rows.every(isFinished);
+  const allCompleted = rows.length > 0 && rows.every((d) => d.status === "completed");
   useEffect(() => {
     if (!hadRows.current || !allDone || hovered) return;
-    const t = setTimeout(close, rows.length ? AUTO_CLOSE_MS : 0);
+    const delay = !rows.length || (toasts && allCompleted) ? 0 : AUTO_CLOSE_MS;
+    const t = setTimeout(close, delay);
     return () => clearTimeout(t);
-  }, [allDone, hovered, rows.length]);
+  }, [allDone, allCompleted, toasts, hovered, rows.length]);
 
   // Fit the OS window to the content. Rust also re-pins the bottom-right
   // corner, so the window grows upward instead of off the screen.
