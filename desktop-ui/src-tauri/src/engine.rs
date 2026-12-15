@@ -1096,7 +1096,13 @@ impl DownloadManager {
         if d.status != DownloadStatus::Completed {
             return Err("This download has not finished yet".into());
         }
-        tauri_plugin_opener::open_path(final_path(&d), None::<&str>).map_err(|e| e.to_string())
+        let path = final_path(&d);
+        // Apex only knows where it saved the file; Windows' own "os error 2"
+        // says nothing useful about why it's missing.
+        if !path.exists() {
+            return Err("This file was moved or deleted since it downloaded.".into());
+        }
+        tauri_plugin_opener::open_path(path, None::<&str>).map_err(|e| e.to_string())
     }
 
     pub fn show_in_folder(&self, id: &str) -> Result<(), String> {
@@ -1107,7 +1113,22 @@ impl DownloadManager {
             .get_download(id)?
             .ok_or("download not found")?;
         let path = final_path(&d);
-        let target = if path.exists() { path } else { temp_path(&d) };
+        let temp = temp_path(&d);
+        let target = if path.exists() {
+            path
+        } else if temp.exists() {
+            temp
+        } else {
+            // The file is gone (moved or deleted): open its folder instead,
+            // or say plainly that the folder is gone too.
+            let dir = path.parent().map(|p| p.to_path_buf());
+            return match dir.filter(|p| p.is_dir()) {
+                Some(dir) => {
+                    tauri_plugin_opener::open_path(dir, None::<&str>).map_err(|e| e.to_string())
+                }
+                None => Err("This file and its folder were moved or deleted.".into()),
+            };
+        };
         tauri_plugin_opener::reveal_item_in_dir(target).map_err(|e| e.to_string())
     }
 
