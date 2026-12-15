@@ -102,8 +102,8 @@ export const PHASES: Phase[] = [
   {
     id: "1.2.5",
     title: "1.2.5",
-    when: "December",
-    status: "next",
+    when: "15 Dec 2026",
+    status: "shipped",
     summary: "Small things that add up.",
     items: [
       { text: "Resume in queue order", tag: "#75", done: true },
