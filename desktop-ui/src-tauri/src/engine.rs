@@ -174,7 +174,8 @@ pub(crate) fn build_client(proxy_url: &str) -> Result<reqwest::Client, String> {
     let proxy_url = proxy_url.trim();
     if !proxy_url.is_empty() {
         let proxy = reqwest::Proxy::all(proxy_url)
-            .map_err(|e| format!("invalid proxy \"{proxy_url}\": {e}"))?;
+            // Never quote the URL back: it can hold a password.
+            .map_err(|_| "That proxy address isn't valid. Use http://host:port or socks5://host:port")?;
         builder = builder.proxy(proxy);
     }
     builder.build().map_err(|e| e.to_string())
@@ -2726,16 +2727,59 @@ fn dedupe_path(path: &Path) -> PathBuf {
     dir.join(format!("{stem} ({}){ext}", uuid::Uuid::new_v4()))
 }
 
+/// Invisible characters that reorder or hide text. A right-to-left override
+/// makes "invoice\u{202E}fdp.exe" read as "invoiceexe.pdf". The zero-width
+/// joiners (U+200C/D) stay: Persian and emoji names need them.
+fn is_deceptive_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{7F}'..='\u{9F}'
+            | '\u{061C}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Files Windows Explorer acts on just by listing their folder: it loads
+/// the icon or target they name, which can send the user's login hash to a
+/// remote server. Browsers save these with ".download" appended too.
+fn is_shell_active(name: &str) -> bool {
+    const EXTENSIONS: [&str; 6] =
+        ["lnk", "url", "scf", "local", "library-ms", "searchconnector-ms"];
+    if name.eq_ignore_ascii_case("desktop.ini") {
+        return true;
+    }
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    // "name.{CLSID}" turns a file into a shell object.
+    EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e))
+        || (ext.starts_with('{') && ext.ends_with('}'))
+}
+
 pub fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
+        .filter(|c| !is_deceptive_char(*c))
         .map(|c| match c {
             '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             c if (c as u32) < 0x20 => '_',
             c => c,
         })
         .collect();
-    let mut cleaned = cleaned.trim().trim_matches('.').to_string();
+    // Dots and spaces together: Windows drops both from the end of a name, so
+    // "a.lnk ." would otherwise slip past the check below and land as "a.lnk".
+    let mut cleaned = cleaned
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+    if cfg!(windows) && is_shell_active(&cleaned) {
+        cleaned.push_str(".download");
+    }
     // Windows reserved device names (CON, NUL, COM1…) are special even with
     // an extension ("CON.txt"); prefix rather than fight the Win32 namespace.
     const RESERVED: [&str; 22] = [
@@ -3059,6 +3103,33 @@ mod tests {
         assert_eq!(sanitize_filename(""), "download");
         assert_eq!(sanitize_filename("..."), "download");
         assert_eq!(sanitize_filename("   "), "download");
+    }
+
+    #[test]
+    fn sanitize_removes_characters_that_disguise_the_extension() {
+        assert_eq!(sanitize_filename("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(sanitize_filename("a\u{2066}b\u{200B}.zip"), "ab.zip");
+        assert_eq!(filename_from_url("https://x.com/a%E2%80%AEfdp.exe"), "afdp.exe");
+        // Real names keep their letters and the joiners they need.
+        assert_eq!(sanitize_filename("\u{645}\u{6CC}\u{200C}\u{62E}.pdf"), "\u{645}\u{6CC}\u{200C}\u{62E}.pdf");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitize_defuses_files_explorer_acts_on() {
+        assert_eq!(sanitize_filename("a.lnk"), "a.lnk.download");
+        assert_eq!(sanitize_filename("A.URL"), "A.URL.download");
+        assert_eq!(sanitize_filename("a.scf"), "a.scf.download");
+        assert_eq!(sanitize_filename("a.lnk ."), "a.lnk.download");
+        assert_eq!(sanitize_filename("a.lnk\u{200B}"), "a.lnk.download");
+        assert_eq!(sanitize_filename("desktop.ini"), "desktop.ini.download");
+        // Applied twice (staging, then add) it must not stack.
+        assert_eq!(sanitize_filename("a.lnk.download"), "a.lnk.download");
+        // A very long name is shortened without losing the suffix.
+        let long = sanitize_filename(&format!("{}.lnk", "a".repeat(400)));
+        assert!(long.ends_with(".download"), "{long}");
+        assert_eq!(sanitize_filename("url.txt"), "url.txt");
+        assert_eq!(sanitize_filename("setup.exe"), "setup.exe");
     }
 
     #[test]

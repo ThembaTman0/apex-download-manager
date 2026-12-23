@@ -104,6 +104,59 @@ fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Apex's own extension in each store. Brave and other Chromium browsers
+/// install the Chrome listing.
+const OFFICIAL_EXTENSIONS: [(&str, &str); 2] = [
+    ("gopdilekdjnfekbmhedjidlmaahnnhco", "Chrome Web Store"),
+    ("bjpggfmgbhafacbcmhpncjaapdknohjg", "Microsoft Edge Add-ons"),
+];
+
+/// Say who is asking to pair. The browser sets the origin, and in Chromium it
+/// holds the extension's ID. Firefox gives every installation a random one,
+/// so there the user has to go by whether they just asked for this.
+fn pairing_message(origin: &str) -> String {
+    let who = if let Some(id) = origin.strip_prefix("chrome-extension://") {
+        match OFFICIAL_EXTENSIONS.iter().find(|(official, _)| *official == id) {
+            Some((_, store)) => format!(
+                "The official Apex extension ({store}) is asking to connect to \
+                 Apex Download Manager."
+            ),
+            None => {
+                let id: String = id.chars().filter(char::is_ascii_alphanumeric).take(40).collect();
+                format!(
+                    "WARNING: this is not the Apex extension from the Chrome or Edge store.\n\n\
+                     An extension with the ID {id} is asking to connect to Apex Download \
+                     Manager. Choose Deny unless you installed it yourself from Apex's \
+                     source code."
+                )
+            }
+        }
+    } else if origin.starts_with("moz-extension://") {
+        "A Firefox extension is asking to connect to Apex Download Manager. \
+         Firefox does not tell Apex which one."
+            .to_string()
+    } else {
+        "A browser extension that Apex can't identify is asking to connect to \
+         Apex Download Manager."
+            .to_string()
+    };
+    format!(
+        "{who}\n\nOnly allow this if you just clicked Pair in the Apex extension. \
+         It will be able to send downloads to this app."
+    )
+}
+
+/// Whether a Host header names this machine. A web page can point its own
+/// domain at 127.0.0.1 (DNS rebinding) and then read our replies as
+/// same-origin, but the browser still sends that domain as the Host.
+fn is_local_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
+
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn handle_conn(mut stream: TcpStream, app: AppHandle) -> std::io::Result<()> {
@@ -134,6 +187,7 @@ async fn handle_conn(mut stream: TcpStream, app: AppHandle) -> std::io::Result<(
     let mut content_length = 0usize;
     let mut token = String::new();
     let mut origin = String::new();
+    let mut foreign_host = false;
     for line in lines {
         let Some((k, v)) = line.split_once(':') else {
             continue;
@@ -142,8 +196,13 @@ async fn handle_conn(mut stream: TcpStream, app: AppHandle) -> std::io::Result<(
             "content-length" => content_length = v.trim().parse().unwrap_or(0),
             "x-apex-token" => token = v.trim().to_string(),
             "origin" => origin = v.trim().to_ascii_lowercase(),
+            "host" => foreign_host |= !is_local_host(v.trim()),
             _ => {}
         }
+    }
+
+    if foreign_host {
+        return respond(&mut stream, 403, r#"{"ok":false}"#, None).await;
     }
 
     // CORS is granted to browser-extension origins only. Ordinary web pages
@@ -216,14 +275,12 @@ async fn handle_conn(mut stream: TcpStream, app: AppHandle) -> std::io::Result<(
                 .await;
             }
             let dialog_app = app.clone();
+            let message = pairing_message(&origin);
             let allowed = tokio::task::spawn_blocking(move || {
                 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
                 dialog_app
                     .dialog()
-                    .message(
-                        "A browser extension is asking to connect to Apex Download Manager.\n\n\
-                         Allow it to send downloads to this app?",
-                    )
+                    .message(message)
                     .title("Pair browser extension")
                     .buttons(MessageDialogButtons::OkCancelCustom(
                         "Allow".to_string(),
@@ -584,6 +641,32 @@ mod tests {
         assert!(!ct_eq("abc123", "abc12"));
         assert!(!ct_eq("", "x"));
         assert!(ct_eq("", ""));
+    }
+
+    #[test]
+    fn pairing_prompt_says_who_is_asking() {
+        let m = pairing_message("chrome-extension://gopdilekdjnfekbmhedjidlmaahnnhco");
+        assert!(m.contains("official") && m.contains("Chrome Web Store"), "{m}");
+        let m = pairing_message("chrome-extension://bjpggfmgbhafacbcmhpncjaapdknohjg");
+        assert!(m.contains("official") && m.contains("Edge"), "{m}");
+        let m = pairing_message("chrome-extension://abcdefghijklmnop");
+        assert!(m.starts_with("WARNING") && m.contains("abcdefghijklmnop"), "{m}");
+        assert!(!m.contains("official"));
+        // An ID that merely starts like ours is not ours.
+        let m = pairing_message("chrome-extension://gopdilekdjnfekbmhedjidlmaahnnhco.x");
+        assert!(m.starts_with("WARNING"), "{m}");
+        assert!(pairing_message("moz-extension://1b2c").contains("Firefox does not tell"));
+    }
+
+    #[test]
+    fn only_local_host_headers_are_served() {
+        assert!(is_local_host("127.0.0.1:43666"));
+        assert!(is_local_host("127.0.0.1"));
+        assert!(is_local_host("LocalHost:43666"));
+        assert!(!is_local_host("evil.example:43666"));
+        assert!(!is_local_host("127.0.0.1.evil.example"));
+        assert!(!is_local_host("localhost:x"));
+        assert!(!is_local_host(""));
     }
 
     #[test]

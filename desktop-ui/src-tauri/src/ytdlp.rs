@@ -112,6 +112,46 @@ fn push_js_runtime_arg(app: &AppHandle, cmd: &mut tokio::process::Command) {
     }
 }
 
+/// Any program on the PC can read another's command line, and a proxy URL may
+/// hold a password, so yt-dlp gets it as a config file on stdin instead.
+const CONFIG_FROM_STDIN: [&str; 2] = ["--config-locations", "-"];
+
+/// The config line for the proxy, quoted the way yt-dlp (shlex) reads it.
+/// yt-dlp decodes stdin with the system code page, so other characters are
+/// percent-encoded, which a URL allows.
+fn proxy_config(proxy_url: &str) -> String {
+    let mut out = String::from("--proxy \"");
+    for c in proxy_url.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_ascii_control() => {}
+            c if c.is_ascii() => out.push(c),
+            c => {
+                for b in c.to_string().bytes() {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+        }
+    }
+    out.push_str("\"\n");
+    out
+}
+
+/// Write the proxy to a yt-dlp started with CONFIG_FROM_STDIN, then close its
+/// stdin so it carries on. Does nothing when no proxy is set.
+async fn send_proxy(child: &mut tokio::process::Child, proxy_url: &str) -> Result<(), String> {
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(proxy_config(proxy_url).as_bytes())
+            .await
+            .map_err(|e| format!("cannot pass the proxy to yt-dlp: {e}"))?;
+    }
+    Ok(())
+}
+
 fn command(program: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
     cmd.stdin(Stdio::null());
@@ -664,6 +704,21 @@ impl Drop for TempCookieFile {
     }
 }
 
+/// Create a file only the current user can read. /tmp is shared on Linux and
+/// the default mode lets everyone read it; on Windows the temp folder is
+/// already private to the user.
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(contents.as_bytes())
+}
+
 fn write_cookie_file(url: &str, cookies: &[GrabCookie]) -> Result<TempCookieFile, String> {
     fn clean(s: &str) -> String {
         s.replace(['\t', '\r', '\n'], "")
@@ -690,7 +745,7 @@ fn write_cookie_file(url: &str, cookies: &[GrabCookie]) -> Result<TempCookieFile
         ));
     }
     let file = std::env::temp_dir().join(format!("apex-grab-{}.txt", uuid::Uuid::new_v4()));
-    std::fs::write(&file, out).map_err(|e| format!("cannot write cookie file: {e}"))?;
+    write_private(&file, &out).map_err(|e| format!("cannot write cookie file: {e}"))?;
     Ok(TempCookieFile(file))
 }
 
@@ -845,7 +900,7 @@ pub async fn probe(
     cmd.args(["-J", "--flat-playlist", "--no-warnings"]);
     push_js_runtime_arg(app, &mut cmd);
     if !proxy_url.is_empty() {
-        cmd.arg("--proxy").arg(&proxy_url);
+        cmd.args(CONFIG_FROM_STDIN).stdin(Stdio::piped());
     }
     if let Some(f) = &cookie_file {
         cmd.arg("--cookies").arg(&f.0);
@@ -854,10 +909,14 @@ pub async fn probe(
         push_header_args(&mut cmd, &hints.headers_for(url));
     }
     cmd.arg("--").arg(url);
-    let output = tokio::time::timeout(Duration::from_secs(90), cmd.output())
-    .await
-    .map_err(|_| "yt-dlp timed out while analyzing the URL".to_string())?
-    .map_err(|e| format!("cannot run yt-dlp: {e}"))?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run yt-dlp: {e}"))?;
+    send_proxy(&mut child, &proxy_url).await?;
+    let output = tokio::time::timeout(Duration::from_secs(90), child.wait_with_output())
+        .await
+        .map_err(|_| "yt-dlp timed out while analyzing the URL".to_string())?
+        .map_err(|e| format!("cannot run yt-dlp: {e}"))?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
@@ -1178,7 +1237,7 @@ pub(crate) async fn drive_video(ctx: &TaskCtx, d: &mut Download) -> Result<bool,
     // instant success without downloading. Mirror the HTTP engine: pick a
     // free " (n)" stem. Partials (.part/.ytdl) don't count, so resumes keep
     // their stem and continue.
-    let stem = dedupe_stem(&d.save_path, &stem);
+    let stem = dedupe_stem(&d.save_path, &without_expansions(&stem));
     if let Some(ext) = Path::new(&d.name).extension() {
         d.name = format!("{}.{}", stem, ext.to_string_lossy());
     }
@@ -1250,7 +1309,7 @@ pub(crate) async fn drive_video(ctx: &TaskCtx, d: &mut Download) -> Result<bool,
     }
     push_js_runtime_arg(&ctx.app, &mut cmd);
     if !proxy_url.is_empty() {
-        cmd.arg("--proxy").arg(&proxy_url);
+        cmd.args(CONFIG_FROM_STDIN).stdin(Stdio::piped());
     }
     // Armed jar (the user's cookie-assisted probe succeeded for this site):
     // run the download with the same browser cookies. The temp file lives
@@ -1268,6 +1327,7 @@ pub(crate) async fn drive_video(ctx: &TaskCtx, d: &mut Download) -> Result<bool,
     cmd.kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(|e| format!("cannot run yt-dlp: {e}"))?;
+    send_proxy(&mut child, &proxy_url).await?;
     let stdout = child.stdout.take().ok_or("no stdout from yt-dlp")?;
     let stderr = child.stderr.take().ok_or("no stderr from yt-dlp")?;
 
@@ -1402,6 +1462,18 @@ pub(crate) async fn drive_video(ctx: &TaskCtx, d: &mut Download) -> Result<bool,
     Ok(true)
 }
 
+/// yt-dlp expands environment variables and a leading "~" in its output
+/// template, so a video titled "$APPDATA" would be saved outside the chosen
+/// folder. There is no escape for either, so replace them. ("%NAME%" is safe:
+/// the template doubles every "%".)
+fn without_expansions(stem: &str) -> String {
+    let s = stem.replace('$', "_");
+    match s.strip_prefix('~') {
+        Some(rest) => format!("_{rest}"),
+        None => s,
+    }
+}
+
 /// First stem with no completed file ("<stem>.<ext>") in `dir`. In-flight
 /// partials don't claim a stem, so a paused download resumes under its own.
 fn dedupe_stem(dir: &str, stem: &str) -> String {
@@ -1473,6 +1545,32 @@ mod tests {
     use super::*;
 
     const HASH: &str = "3f786850e387550fdab836ed7e6dc881de23001b9b2d3c1c2a0e64c5b4bc2b7a";
+
+    #[test]
+    fn proxy_config_quotes_what_yt_dlp_would_misread() {
+        assert_eq!(proxy_config("http://u:p#w@h:1"), "--proxy \"http://u:p#w@h:1\"\n");
+        assert_eq!(proxy_config(r#"http://u:a"b\c@h"#), "--proxy \"http://u:a\\\"b\\\\c@h\"\n");
+        assert_eq!(proxy_config("http://u:\u{e4}@h"), "--proxy \"http://u:%C3%A4@h\"\n");
+        // A line break can't smuggle in a second option.
+        assert_eq!(proxy_config("http://h\n--exec x"), "--proxy \"http://h--exec x\"\n");
+    }
+
+    #[test]
+    fn video_names_cannot_expand_into_other_folders() {
+        assert_eq!(without_expansions("$APPDATA evil"), "_APPDATA evil");
+        assert_eq!(without_expansions("${HOME}evil"), "_{HOME}evil");
+        assert_eq!(without_expansions("~evil"), "_evil");
+        assert_eq!(without_expansions("5 ~ 10 minutes"), "5 ~ 10 minutes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cookie_file_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = write_cookie_file("https://x.com/", &[]).unwrap();
+        let mode = std::fs::metadata(&f.0).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     #[test]
     fn expected_sha256_finds_the_named_file() {
