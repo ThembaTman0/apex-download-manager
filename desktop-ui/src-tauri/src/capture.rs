@@ -104,6 +104,17 @@ fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Whether a Host header names this machine. A web page can point its own
+/// domain at 127.0.0.1 (DNS rebinding) and then read our replies as
+/// same-origin, but the browser still sends that domain as the Host.
+fn is_local_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
+
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn handle_conn(mut stream: TcpStream, app: AppHandle) -> std::io::Result<()> {
@@ -134,6 +145,7 @@ async fn handle_conn(mut stream: TcpStream, app: AppHandle) -> std::io::Result<(
     let mut content_length = 0usize;
     let mut token = String::new();
     let mut origin = String::new();
+    let mut foreign_host = false;
     for line in lines {
         let Some((k, v)) = line.split_once(':') else {
             continue;
@@ -142,8 +154,13 @@ async fn handle_conn(mut stream: TcpStream, app: AppHandle) -> std::io::Result<(
             "content-length" => content_length = v.trim().parse().unwrap_or(0),
             "x-apex-token" => token = v.trim().to_string(),
             "origin" => origin = v.trim().to_ascii_lowercase(),
+            "host" => foreign_host |= !is_local_host(v.trim()),
             _ => {}
         }
+    }
+
+    if foreign_host {
+        return respond(&mut stream, 403, r#"{"ok":false}"#, None).await;
     }
 
     // CORS is granted to browser-extension origins only. Ordinary web pages
@@ -584,6 +601,17 @@ mod tests {
         assert!(!ct_eq("abc123", "abc12"));
         assert!(!ct_eq("", "x"));
         assert!(ct_eq("", ""));
+    }
+
+    #[test]
+    fn only_local_host_headers_are_served() {
+        assert!(is_local_host("127.0.0.1:43666"));
+        assert!(is_local_host("127.0.0.1"));
+        assert!(is_local_host("LocalHost:43666"));
+        assert!(!is_local_host("evil.example:43666"));
+        assert!(!is_local_host("127.0.0.1.evil.example"));
+        assert!(!is_local_host("localhost:x"));
+        assert!(!is_local_host(""));
     }
 
     #[test]

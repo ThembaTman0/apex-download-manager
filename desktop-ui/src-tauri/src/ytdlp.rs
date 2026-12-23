@@ -664,6 +664,21 @@ impl Drop for TempCookieFile {
     }
 }
 
+/// Create a file only the current user can read. /tmp is shared on Linux and
+/// the default mode lets everyone read it; on Windows the temp folder is
+/// already private to the user.
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(contents.as_bytes())
+}
+
 fn write_cookie_file(url: &str, cookies: &[GrabCookie]) -> Result<TempCookieFile, String> {
     fn clean(s: &str) -> String {
         s.replace(['\t', '\r', '\n'], "")
@@ -690,7 +705,7 @@ fn write_cookie_file(url: &str, cookies: &[GrabCookie]) -> Result<TempCookieFile
         ));
     }
     let file = std::env::temp_dir().join(format!("apex-grab-{}.txt", uuid::Uuid::new_v4()));
-    std::fs::write(&file, out).map_err(|e| format!("cannot write cookie file: {e}"))?;
+    write_private(&file, &out).map_err(|e| format!("cannot write cookie file: {e}"))?;
     Ok(TempCookieFile(file))
 }
 
@@ -1178,7 +1193,7 @@ pub(crate) async fn drive_video(ctx: &TaskCtx, d: &mut Download) -> Result<bool,
     // instant success without downloading. Mirror the HTTP engine: pick a
     // free " (n)" stem. Partials (.part/.ytdl) don't count, so resumes keep
     // their stem and continue.
-    let stem = dedupe_stem(&d.save_path, &stem);
+    let stem = dedupe_stem(&d.save_path, &without_expansions(&stem));
     if let Some(ext) = Path::new(&d.name).extension() {
         d.name = format!("{}.{}", stem, ext.to_string_lossy());
     }
@@ -1402,6 +1417,18 @@ pub(crate) async fn drive_video(ctx: &TaskCtx, d: &mut Download) -> Result<bool,
     Ok(true)
 }
 
+/// yt-dlp expands environment variables and a leading "~" in its output
+/// template, so a video titled "$APPDATA" would be saved outside the chosen
+/// folder. There is no escape for either, so replace them. ("%NAME%" is safe:
+/// the template doubles every "%".)
+fn without_expansions(stem: &str) -> String {
+    let s = stem.replace('$', "_");
+    match s.strip_prefix('~') {
+        Some(rest) => format!("_{rest}"),
+        None => s,
+    }
+}
+
 /// First stem with no completed file ("<stem>.<ext>") in `dir`. In-flight
 /// partials don't claim a stem, so a paused download resumes under its own.
 fn dedupe_stem(dir: &str, stem: &str) -> String {
@@ -1473,6 +1500,23 @@ mod tests {
     use super::*;
 
     const HASH: &str = "3f786850e387550fdab836ed7e6dc881de23001b9b2d3c1c2a0e64c5b4bc2b7a";
+
+    #[test]
+    fn video_names_cannot_expand_into_other_folders() {
+        assert_eq!(without_expansions("$APPDATA evil"), "_APPDATA evil");
+        assert_eq!(without_expansions("${HOME}evil"), "_{HOME}evil");
+        assert_eq!(without_expansions("~evil"), "_evil");
+        assert_eq!(without_expansions("5 ~ 10 minutes"), "5 ~ 10 minutes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cookie_file_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = write_cookie_file("https://x.com/", &[]).unwrap();
+        let mode = std::fs::metadata(&f.0).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     #[test]
     fn expected_sha256_finds_the_named_file() {
