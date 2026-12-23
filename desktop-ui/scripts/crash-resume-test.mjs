@@ -181,7 +181,17 @@ async function main() {
   let kills = 0;
   for (let i = 0; i < KILLS && !existsSync(target); i++) {
     const child = launch();
-    await sleep(1500 + rand() * 3000);
+    if (FLAKY && i === 0) {
+      // Apex first saves progress about 1.5 s into a transfer. This mode
+      // checks that saved progress is kept, so the first kill has to come
+      // after that; an earlier one rightly starts over. The plain run still
+      // covers kills that land before the first save.
+      const until = Date.now() + 30_000;
+      while (sent === 0 && Date.now() < until) await sleep(50);
+      await sleep(3000 + rand() * 2000);
+    } else {
+      await sleep(1500 + rand() * 3000);
+    }
     if (existsSync(target)) { killTree(child); break; }
     const before = sent;
     killTree(child);

@@ -83,10 +83,12 @@ jobs:
 
       # Guard against the mistake this repo has actually made: tagging without
       # bumping. Both version files must agree with the tag or nothing runs.
+      # Scripts read the tag from GITHUB_REF_NAME, never ${{ }}: that pastes the
+      # text into the script, so a crafted tag name would run as code.
       - name: Check the tag matches the app version
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}" -replace '^v', ''
+          $tag = $env:GITHUB_REF_NAME -replace '^v', ''
           $conf = (Get-Content desktop-ui/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $cargo = ([regex]::Match((Get-Content desktop-ui/src-tauri/Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
           "tag=$tag  tauri.conf.json=$conf  Cargo.toml=$cargo"
@@ -121,7 +123,7 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
         run: |
           $repo = "ThembaTman0/apex-download-manager-releases"
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:GITHUB_REF_NAME
           gh release view $tag --repo $repo *> $null
           if ($LASTEXITCODE -eq 0) {
             "Release $tag already exists in $repo, leaving it as is."
@@ -161,7 +163,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:GITHUB_REF_NAME
           $version = $tag.TrimStart('v')
           $exe = "desktop-ui/src-tauri/target/release/apex-download-manager.exe"
           if (-not (Test-Path $exe)) { throw "The release exe is missing at $exe." }
@@ -204,7 +206,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:GITHUB_REF_NAME
           $files = @(
             Get-ChildItem desktop-ui/src-tauri/target/release/bundle/nsis/*-setup.exe
             Get-ChildItem desktop-ui/src-tauri/target/release/bundle/msi/*.msi
@@ -232,7 +234,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:GITHUB_REF_NAME
           $dir = Join-Path $env:RUNNER_TEMP "mirror"
           New-Item -ItemType Directory -Force $dir | Out-Null
           gh release download $tag --repo ThembaTman0/apex-download-manager-releases `
@@ -256,7 +258,7 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:GITHUB_REF_NAME
           $version = $tag -replace '^v', ''
           $msi = Get-ChildItem desktop-ui/src-tauri/target/release/bundle/msi -Filter "*_${version}_x64_en-US.msi" | Select-Object -First 1
           if (-not $msi) { throw "Built MSI for $version not found." }
@@ -295,7 +297,7 @@ jobs:
             "::notice::CHOCO_API_KEY is not set, skipping the Chocolatey push."
             exit 0
           }
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:GITHUB_REF_NAME
           $version = $tag -replace '^v', ''
           $msi = Get-ChildItem desktop-ui/src-tauri/target/release/bundle/msi -Filter "*_${version}_x64_en-US.msi" | Select-Object -First 1
           if (-not $msi) { throw "Built MSI for $version not found." }
@@ -344,7 +346,7 @@ jobs:
             exit 0
           }
           Invoke-RestMethod -Method Post -Uri $env:VERCEL_DEPLOY_HOOK | Out-Null
-          "::notice::Asked Vercel to rebuild the site for ${{ github.ref_name }}."
+          "::notice::Asked Vercel to rebuild the site for $env:GITHUB_REF_NAME."
 
   # AppImage + .deb, uploaded to the same release after the Windows job has
   # created it. tauri-action finds the latest.json already there and adds the
