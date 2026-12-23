@@ -2,6 +2,11 @@ use crate::models::{Download, DownloadStatus, Segment, Settings};
 use rusqlite::{params, Connection};
 use std::path::Path;
 
+/// Where the settings row keeps the encrypted proxy password. Not part of
+/// `Settings`: the rest of the app only ever sees the complete `proxy_url`.
+#[cfg(windows)]
+const PROXY_PASSWORD_KEY: &str = "proxyPassword";
+
 pub struct Db {
     conn: Connection,
 }
@@ -12,6 +17,16 @@ impl Db {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        // Sign-in cookies of unfinished downloads and the proxy password live
+        // here; keep other users out. SQLite gives the -wal and -shm files it
+        // creates the same mode; ones left by an older version are fixed too.
+        #[cfg(unix)]
+        for suffix in ["", "-wal", "-shm"] {
+            use std::os::unix::fs::PermissionsExt;
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA secure_delete = ON;
@@ -210,14 +225,48 @@ impl Db {
             [],
             |row| row.get(0),
         );
-        match value {
-            Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
-            Err(_) => Settings::default(),
+        let Ok(json) = value else {
+            return Settings::default();
+        };
+        let settings: Settings = serde_json::from_str(&json).unwrap_or_default();
+        #[cfg(windows)]
+        let settings = self.reveal_proxy_password(settings, &json);
+        settings
+    }
+
+    /// Put the decrypted password back into `proxy_url`. If it can't be read
+    /// (database moved to another PC or account) the proxy stays set without
+    /// it, so downloads fail at the proxy rather than quietly going direct.
+    #[cfg(windows)]
+    fn reveal_proxy_password(&self, mut settings: Settings, json: &str) -> Settings {
+        let stored = serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .and_then(|v| v[PROXY_PASSWORD_KEY].as_str().map(str::to_owned));
+        if let Some(stored) = stored {
+            if let Some(password) = crate::secret::decrypt(&stored) {
+                settings.proxy_url = crate::secret::join_password(&settings.proxy_url, &password);
+            }
+        } else if crate::secret::split_password(&settings.proxy_url).is_some() {
+            // Saved as plain text by 1.2.5 or older: encrypt it now, and empty
+            // the write-ahead log so no readable copy is left in it.
+            if self.save_settings(&settings).is_ok() {
+                let _ = self
+                    .conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            }
         }
+        settings
     }
 
     pub fn save_settings(&self, s: &Settings) -> Result<(), String> {
-        let json = serde_json::to_string(s).map_err(|e| e.to_string())?;
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut value = serde_json::to_value(s).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        if let Some((url, password)) = crate::secret::split_password(&s.proxy_url) {
+            value["proxyUrl"] = url.into();
+            value[PROXY_PASSWORD_KEY] = crate::secret::encrypt(&password)?.into();
+        }
+        let json = value.to_string();
         self.conn
             .execute(
                 "INSERT INTO settings (key, value) VALUES ('settings', ?1)
@@ -312,4 +361,102 @@ fn row_to_download(row: &rusqlite::Row) -> rusqlite::Result<Download> {
         queue_order: row.get("queue_order")?,
         subtitle_lang: row.get("subtitle_lang")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder of its own per test, cleaned up afterwards.
+    struct TestDir(std::path::PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            TestDir(std::env::temp_dir().join(format!("apex-db-test-{}", uuid::Uuid::new_v4())))
+        }
+        fn open(&self) -> Db {
+            Db::open(&self.0.join("apex.db")).unwrap()
+        }
+        /// Whether any database file holds `text` in readable form.
+        #[cfg(windows)]
+        fn contains(&self, text: &str) -> bool {
+            std::fs::read_dir(&self.0).unwrap().flatten().any(|e| {
+                let bytes = std::fs::read(e.path()).unwrap_or_default();
+                bytes.windows(text.len()).any(|w| w == text.as_bytes())
+            })
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const PROXY: &str = "http://bob:hunter2secret@proxy:8080";
+
+    fn with_proxy(url: &str) -> Settings {
+        Settings { proxy_url: url.into(), ..Default::default() }
+    }
+
+    #[cfg(windows)]
+    fn insert_raw(db: &Db, json: String) {
+        db.conn
+            .execute("INSERT INTO settings (key, value) VALUES ('settings', ?1)", params![json])
+            .unwrap();
+    }
+
+    #[test]
+    fn proxy_survives_a_save_and_load() {
+        let dir = TestDir::new();
+        let db = dir.open();
+        for url in [PROXY, "http://proxy:8080", ""] {
+            db.save_settings(&with_proxy(url)).unwrap();
+            assert_eq!(db.load_settings().proxy_url, url);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn proxy_password_is_never_readable_on_disk() {
+        let dir = TestDir::new();
+        let db = dir.open();
+        db.save_settings(&with_proxy(PROXY)).unwrap();
+        assert!(dir.contains("bob@proxy"));
+        assert!(!dir.contains("hunter2secret"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_plain_text_password_from_an_older_version_is_encrypted() {
+        let dir = TestDir::new();
+        let db = dir.open();
+        insert_raw(&db, serde_json::to_string(&with_proxy(PROXY)).unwrap());
+        assert!(dir.contains("hunter2secret"));
+        assert_eq!(db.load_settings().proxy_url, PROXY);
+        assert!(!dir.contains("hunter2secret"));
+        assert_eq!(db.load_settings().proxy_url, PROXY);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unreadable_password_keeps_the_proxy() {
+        let dir = TestDir::new();
+        let db = dir.open();
+        let mut v = serde_json::to_value(with_proxy("http://bob@proxy:8080")).unwrap();
+        v[PROXY_PASSWORD_KEY] = "00ff".into();
+        insert_raw(&db, v.to_string());
+        assert_eq!(db.load_settings().proxy_url, "http://bob@proxy:8080");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_files_are_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let db = dir.open();
+        db.save_settings(&Settings::default()).unwrap();
+        for e in std::fs::read_dir(&dir.0).unwrap().flatten() {
+            let mode = e.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{:?}", e.path());
+        }
+    }
 }

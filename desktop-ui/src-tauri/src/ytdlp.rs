@@ -112,6 +112,46 @@ fn push_js_runtime_arg(app: &AppHandle, cmd: &mut tokio::process::Command) {
     }
 }
 
+/// Any program on the PC can read another's command line, and a proxy URL may
+/// hold a password, so yt-dlp gets it as a config file on stdin instead.
+const CONFIG_FROM_STDIN: [&str; 2] = ["--config-locations", "-"];
+
+/// The config line for the proxy, quoted the way yt-dlp (shlex) reads it.
+/// yt-dlp decodes stdin with the system code page, so other characters are
+/// percent-encoded, which a URL allows.
+fn proxy_config(proxy_url: &str) -> String {
+    let mut out = String::from("--proxy \"");
+    for c in proxy_url.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_ascii_control() => {}
+            c if c.is_ascii() => out.push(c),
+            c => {
+                for b in c.to_string().bytes() {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+        }
+    }
+    out.push_str("\"\n");
+    out
+}
+
+/// Write the proxy to a yt-dlp started with CONFIG_FROM_STDIN, then close its
+/// stdin so it carries on. Does nothing when no proxy is set.
+async fn send_proxy(child: &mut tokio::process::Child, proxy_url: &str) -> Result<(), String> {
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(proxy_config(proxy_url).as_bytes())
+            .await
+            .map_err(|e| format!("cannot pass the proxy to yt-dlp: {e}"))?;
+    }
+    Ok(())
+}
+
 fn command(program: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
     cmd.stdin(Stdio::null());
@@ -860,7 +900,7 @@ pub async fn probe(
     cmd.args(["-J", "--flat-playlist", "--no-warnings"]);
     push_js_runtime_arg(app, &mut cmd);
     if !proxy_url.is_empty() {
-        cmd.arg("--proxy").arg(&proxy_url);
+        cmd.args(CONFIG_FROM_STDIN).stdin(Stdio::piped());
     }
     if let Some(f) = &cookie_file {
         cmd.arg("--cookies").arg(&f.0);
@@ -869,10 +909,14 @@ pub async fn probe(
         push_header_args(&mut cmd, &hints.headers_for(url));
     }
     cmd.arg("--").arg(url);
-    let output = tokio::time::timeout(Duration::from_secs(90), cmd.output())
-    .await
-    .map_err(|_| "yt-dlp timed out while analyzing the URL".to_string())?
-    .map_err(|e| format!("cannot run yt-dlp: {e}"))?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run yt-dlp: {e}"))?;
+    send_proxy(&mut child, &proxy_url).await?;
+    let output = tokio::time::timeout(Duration::from_secs(90), child.wait_with_output())
+        .await
+        .map_err(|_| "yt-dlp timed out while analyzing the URL".to_string())?
+        .map_err(|e| format!("cannot run yt-dlp: {e}"))?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
@@ -1265,7 +1309,7 @@ pub(crate) async fn drive_video(ctx: &TaskCtx, d: &mut Download) -> Result<bool,
     }
     push_js_runtime_arg(&ctx.app, &mut cmd);
     if !proxy_url.is_empty() {
-        cmd.arg("--proxy").arg(&proxy_url);
+        cmd.args(CONFIG_FROM_STDIN).stdin(Stdio::piped());
     }
     // Armed jar (the user's cookie-assisted probe succeeded for this site):
     // run the download with the same browser cookies. The temp file lives
@@ -1283,6 +1327,7 @@ pub(crate) async fn drive_video(ctx: &TaskCtx, d: &mut Download) -> Result<bool,
     cmd.kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(|e| format!("cannot run yt-dlp: {e}"))?;
+    send_proxy(&mut child, &proxy_url).await?;
     let stdout = child.stdout.take().ok_or("no stdout from yt-dlp")?;
     let stderr = child.stderr.take().ok_or("no stderr from yt-dlp")?;
 
@@ -1500,6 +1545,15 @@ mod tests {
     use super::*;
 
     const HASH: &str = "3f786850e387550fdab836ed7e6dc881de23001b9b2d3c1c2a0e64c5b4bc2b7a";
+
+    #[test]
+    fn proxy_config_quotes_what_yt_dlp_would_misread() {
+        assert_eq!(proxy_config("http://u:p#w@h:1"), "--proxy \"http://u:p#w@h:1\"\n");
+        assert_eq!(proxy_config(r#"http://u:a"b\c@h"#), "--proxy \"http://u:a\\\"b\\\\c@h\"\n");
+        assert_eq!(proxy_config("http://u:\u{e4}@h"), "--proxy \"http://u:%C3%A4@h\"\n");
+        // A line break can't smuggle in a second option.
+        assert_eq!(proxy_config("http://h\n--exec x"), "--proxy \"http://h--exec x\"\n");
+    }
 
     #[test]
     fn video_names_cannot_expand_into_other_folders() {

@@ -174,7 +174,8 @@ pub(crate) fn build_client(proxy_url: &str) -> Result<reqwest::Client, String> {
     let proxy_url = proxy_url.trim();
     if !proxy_url.is_empty() {
         let proxy = reqwest::Proxy::all(proxy_url)
-            .map_err(|e| format!("invalid proxy \"{proxy_url}\": {e}"))?;
+            // Never quote the URL back: it can hold a password.
+            .map_err(|_| "That proxy address isn't valid. Use http://host:port or socks5://host:port")?;
         builder = builder.proxy(proxy);
     }
     builder.build().map_err(|e| e.to_string())

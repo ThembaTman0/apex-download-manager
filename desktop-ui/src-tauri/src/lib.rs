@@ -6,6 +6,7 @@ mod engine;
 mod models;
 #[cfg(windows)]
 mod pin_icon;
+mod secret;
 mod ytdlp;
 
 use std::time::Duration;
