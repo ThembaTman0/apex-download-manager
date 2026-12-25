@@ -19,6 +19,7 @@ import {
   Bug,
   Check,
   ClipboardCopy,
+  Coffee,
   ListX,
   Copy,
   Download,
@@ -457,6 +458,22 @@ export function SettingsPage() {
             />
             <span className="text-sm text-ink-mid">
               Launch Apex when I sign in
+            </span>
+          </label>
+        </Field>
+
+        <Field
+          icon={Coffee}
+          label="Keep awake"
+          hint="The screen can still turn off, and closing a laptop's lid still puts it to sleep. On battery, some laptops may sleep anyway."
+        >
+          <label className="flex items-center gap-2.5 cursor-pointer select-none py-1">
+            <Checkbox
+              checked={form.keepAwake}
+              onChange={(e) => update({ keepAwake: e.target.checked })}
+            />
+            <span className="text-sm text-ink-mid">
+              Don't let the computer sleep while downloading
             </span>
           </label>
         </Field>

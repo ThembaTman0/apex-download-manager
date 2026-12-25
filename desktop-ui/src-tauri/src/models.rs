@@ -167,6 +167,8 @@ pub struct Settings {
     pub auto_organize: bool,
     /// What to do when the queue drains: "none" | "sleep" | "hibernate" | "shutdown".
     pub queue_done_action: String,
+    /// Stop the PC from going to sleep on its own while something downloads.
+    pub keep_awake: bool,
     /// Accept downloads pushed by the browser extension.
     pub capture_enabled: bool,
     /// Prompt for approval before starting a browser-captured download, so a
@@ -222,6 +224,7 @@ impl Default for Settings {
             watch_clipboard: true,
             auto_organize: false,
             queue_done_action: "none".into(),
+            keep_awake: true,
             capture_enabled: true,
             capture_confirm: true,
             capture_port: 43666,
@@ -389,6 +392,15 @@ mod tests {
             auto_organize: true,
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn settings_saved_before_keep_awake_existed_get_it_switched_on() {
+        let s: Settings = serde_json::from_str(r#"{"watchClipboard":false}"#).unwrap();
+        assert!(s.keep_awake);
+        assert!(!s.watch_clipboard, "saved choices are kept");
+        let s: Settings = serde_json::from_str(r#"{"keepAwake":false}"#).unwrap();
+        assert!(!s.keep_awake);
     }
 
     #[test]

@@ -193,6 +193,7 @@ const demoSettings = {
   removeCompleted: false,
   autoOrganize: true,
   queueDoneAction: "none",
+  keepAwake: true,
   captureEnabled: true,
   captureConfirm: true,
   capturePort: 43666,

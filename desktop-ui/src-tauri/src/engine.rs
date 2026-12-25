@@ -236,6 +236,14 @@ impl DownloadManager {
         self.db.lock().unwrap().get_download(id)
     }
 
+    /// Whether the PC should be kept from sleeping: something is downloading,
+    /// waiting to retry or merging, and the user hasn't turned this off.
+    pub fn wants_awake(&self) -> bool {
+        // Two statements, so the two locks are never held together.
+        let allowed = self.settings.lock().unwrap().keep_awake;
+        allowed && !self.active.lock().unwrap().is_empty()
+    }
+
     pub fn get_settings(&self) -> Settings {
         self.settings.lock().unwrap().clone()
     }

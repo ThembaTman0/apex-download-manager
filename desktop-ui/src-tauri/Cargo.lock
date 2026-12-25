@@ -75,6 +75,7 @@ dependencies = [
  "tokio-util",
  "uuid",
  "windows 0.61.3",
+ "zbus",
  "zip",
 ]
 

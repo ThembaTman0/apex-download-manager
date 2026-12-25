@@ -71,6 +71,8 @@ export interface Settings {
   removeCompleted: boolean;
   autoOrganize: boolean;
   queueDoneAction: QueueDoneAction;
+  /** Stop the PC from sleeping on its own while something downloads. */
+  keepAwake: boolean;
   captureEnabled: boolean;
   captureConfirm: boolean;
   capturePort: number;

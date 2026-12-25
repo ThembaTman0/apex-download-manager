@@ -3,6 +3,7 @@ mod commands;
 mod diag;
 mod db;
 mod engine;
+mod keep_awake;
 mod models;
 #[cfg(windows)]
 mod pin_icon;
@@ -533,12 +534,16 @@ pub fn run() {
                 }
             });
 
-            // --- Tray tooltip + taskbar progress: how far along the queue is ---
+            // --- Tray tooltip + taskbar progress: how far along the queue is.
+            //     Also keeps the PC awake while something is downloading ---
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut last_tip = String::new();
+                let mut keep_awake = keep_awake::KeepAwake::default();
                 loop {
                     tokio::time::sleep(Duration::from_secs(2)).await;
+                    let wanted = handle.state::<DownloadManager>().wants_awake();
+                    keep_awake.set(wanted).await;
                     let summary = handle
                         .state::<DownloadManager>()
                         .list()
