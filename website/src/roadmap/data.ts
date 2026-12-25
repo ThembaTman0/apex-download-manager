@@ -22,7 +22,7 @@ export type Phase = {
   items: Item[];
 };
 
-export const UPDATED = "15 December 2026";
+export const UPDATED = "25 December 2026";
 
 export const PHASES: Phase[] = [
   {
@@ -71,7 +71,7 @@ export const PHASES: Phase[] = [
     items: [
       { text: "Drop downloads the browser revives from an earlier session", done: true },
       { text: "End-to-end test in a throwaway Brave profile", done: true },
-      { text: "Firefox, Edge and Chrome store review", tag: "in review" },
+      { text: "Live in the Firefox, Edge and Chrome stores", done: true },
     ],
   },
   {
@@ -111,6 +111,20 @@ export const PHASES: Phase[] = [
       { text: "Small files stay in the browser", done: true },
       { text: "Download Again for a missing file", done: true },
       { text: "Shift+click range selection and window zoom", done: true },
+    ],
+  },
+  {
+    id: "1.2.6",
+    title: "1.2.6",
+    when: "Soon",
+    status: "next",
+    summary: "Downloads that finish while you are away, and tighter security.",
+    items: [
+      { text: "Keep the PC awake while downloading", done: true },
+      { text: "Never save a sign-in page as the file", done: true },
+      { text: "Keep progress when a link expires", done: true },
+      { text: "Security review fixes, incl. an encrypted proxy password on Windows", done: true },
+      { text: "The pairing prompt says which extension is asking", done: true },
     ],
   },
   {
