@@ -11,7 +11,7 @@
 // Build first:  cd src-tauri; cargo build --features crash-test
 // Run:          node scripts/crash-resume-test.mjs [--kills 8] [--size-mb 256]
 //               [--rate-mb 6] [--exe path] [--seed n] [--flaky-if-range]
-//               [--max-conns n]
+//               [--max-conns n] [--expired-link]
 // #74 check:    --kills 0 --max-conns 2 --size-mb 256 --rate-mb 2 [--second]
 // Quit any running Apex first: single-instance would hand the test off to it.
 
@@ -48,6 +48,13 @@ let refused = 0;
 // limit and start the second one at that many connections, so it is
 // (almost) never refused.
 const SECOND = process.argv.includes("--second");
+// --expired-link: after the first kill the link "expires" for one run and
+// answers everything with a sign-in page (200, text/html), then works again,
+// like a link the user renewed. Apex must keep its progress and must not save
+// the page as the file.
+const EXPIRED = process.argv.includes("--expired-link");
+let expired = false;
+let pagesServed = 0;
 const KILLS = Number(args.kills ?? 8);
 const SIZE = Number(args["size-mb"] ?? 256) * 1024 * 1024;
 const RATE = Number(args["rate-mb"] ?? 6) * 1024 * 1024; // bytes/s, all connections
@@ -92,6 +99,11 @@ async function throttle(n) {
 
 const server = createServer(async (req, res) => {
   if (!req.url.startsWith("/blob.bin")) return res.writeHead(404).end();
+  if (expired) {
+    pagesServed++;
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    return res.end("<!DOCTYPE html><title>Sign in</title><p>This link has expired.");
+  }
   let start = 0, end = SIZE - 1, partial = false;
   const range = req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
   const ifRange = req.headers["if-range"];
@@ -181,9 +193,9 @@ async function main() {
   let kills = 0;
   for (let i = 0; i < KILLS && !existsSync(target); i++) {
     const child = launch();
-    if (FLAKY && i === 0) {
-      // Apex first saves progress about 1.5 s into a transfer. This mode
-      // checks that saved progress is kept, so the first kill has to come
+    if ((FLAKY || EXPIRED) && i === 0) {
+      // Apex first saves progress about 1.5 s into a transfer. These modes
+      // check that saved progress is kept, so the first kill has to come
       // after that; an earlier one rightly starts over. The plain run still
       // covers kills that land before the first save.
       const until = Date.now() + 30_000;
@@ -199,6 +211,19 @@ async function main() {
     kills++;
     console.log(`kill ${kills}: ~${(before / 1048576).toFixed(1)} MB served so far`);
     await sleep(300);
+    if (EXPIRED && i === 0) {
+      expired = true;
+      const visit = launch();
+      const until = Date.now() + 20_000;
+      while (pagesServed === 0 && Date.now() < until) await sleep(50);
+      await sleep(3000); // time to go wrong: reset, or save the page
+      killTree(visit);
+      await new Promise((r) => (visit.exitCode !== null ? r() : visit.once("exit", r)));
+      expired = false;
+      console.log(`expired link: ${pagesServed} sign-in pages served`);
+      if (existsSync(target)) { server.close(); console.error("FAIL: the sign-in page was saved as the file\nwork dir kept: " + work); process.exit(1); }
+      await sleep(300);
+    }
   }
 
   const child = launch();
@@ -241,6 +266,11 @@ async function main() {
     console.log(`flaky If-Range answers: ${flakyAnswers}, downloads started from byte 0: ${fromZero}, served ${((sent / SIZE) * 100).toFixed(0)}% of the file size`);
     if (flakyAnswers === 0) fail("the resume check was never exercised");
     if (fromZero > 1) fail(`started from byte 0 ${fromZero} times: progress was thrown away on resume`);
+  }
+  if (EXPIRED) {
+    console.log(`downloads started from byte 0: ${fromZero}, served ${((sent / SIZE) * 100).toFixed(0)}% of the file size`);
+    if (pagesServed === 0) fail("the expired link was never visited");
+    if (fromZero > 1) fail(`started from byte 0 ${fromZero} times: an expired link threw the progress away`);
   }
   console.log(`PASS: survived ${kills} kills, SHA-256 ${got}`);
   rmSync(work, { recursive: true, force: true });

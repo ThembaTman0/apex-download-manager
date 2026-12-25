@@ -68,7 +68,7 @@ export function DetailsPanel() {
                 <StatusBadge status={download.status} id={download.id} />
               </div>
               {download.error && (
-                <p className="text-xs text-error-soft mt-2 break-all">{download.error}</p>
+                <p className="text-xs text-error-soft mt-2 break-words">{download.error}</p>
               )}
               {(download.status === "failed" || download.status === "downloading") &&
                 looksLikeExpiredLink(download.error) && (

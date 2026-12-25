@@ -62,6 +62,12 @@ jobs:
         working-directory: desktop-ui
         run: node scripts/crash-resume-test.mjs --kills 6 --flaky-if-range
 
+      # A link that expires mid-download answers with a sign-in page. Apex must
+      # keep its progress for the renewed link and never save the page.
+      - name: Same, with a link that expires and is renewed
+        working-directory: desktop-ui
+        run: node scripts/crash-resume-test.mjs --kills 3 --expired-link
+
       # A file host that serves only 2 connections at once and answers the rest
       # with 503 (#74). Long enough (about 2 minutes) that refused connections
       # outlast every retry: before the fix the whole download failed. A second

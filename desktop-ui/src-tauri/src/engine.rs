@@ -627,6 +627,9 @@ impl DownloadManager {
                     }
                 }
             }
+            if probe.web_page && expects_file(&p.name) {
+                p.warning = WEB_PAGE_ERROR.to_string();
+            }
             CaptureView {
                 id: p.id.clone(),
                 url: p.url.clone(),
@@ -1324,7 +1327,8 @@ fn queue_target(from: usize, last: usize, direction: &str) -> Result<usize, Stri
 /// conditions (bad disk path, gone/private content, missing tools) fail fast.
 fn is_retryable(e: &str) -> bool {
     let e = e.to_lowercase();
-    const PERMANENT: [&str; 8] = [
+    const PERMANENT: [&str; 9] = [
+        "opened a web page",
         "cannot create",
         "cannot allocate",
         "cannot finalize",
@@ -1545,7 +1549,7 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
             let verdict = tokio::select! {
                 _ = ctx.cancel.cancelled() => return Ok(false),
                 r = async { check } => match r {
-                    Ok(resp) => {
+                    Ok(mut resp) => {
                         let h = resp.headers();
                         let text = |name: header::HeaderName| {
                             h.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
@@ -1561,6 +1565,16 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
                             "resume-check host={host} status={} verdict={v:?}",
                             resp.status().as_u16()
                         ));
+                        // An expired link often answers with a sign-in or
+                        // error page. That is not a new version of the file:
+                        // keep the progress for when the link is renewed.
+                        if v == ResumeVerdict::Changed
+                            && expects_file(&d.name)
+                            && is_web_page(&mut resp).await
+                        {
+                            crate::diag::log(&format!("web page instead of file host={host}"));
+                            return Err(WEB_PAGE_ERROR.into());
+                        }
                         v
                     }
                     Err(e) => {
@@ -1615,6 +1629,10 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
                 d.name = sanitize_filename(&name);
                 d.file_type = file_type_from_name(&d.name);
             }
+        }
+        if probe.web_page && expects_file(&d.name) {
+            crate::diag::log(&format!("web page instead of file host={host}"));
+            return Err(WEB_PAGE_ERROR.into());
         }
         // Still extensionless? Borrow the extension from Content-Type so the
         // file opens with the right app and the UI shows a real type.
@@ -1704,6 +1722,7 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
 
     let fail_cancel = ctx.cancel.child_token();
     let supports_ranges = d.supports_ranges;
+    let wants_file = expects_file(&d.name);
     let request_headers = Arc::new(d.request_headers.clone());
     let mut next_index: usize = 0;
     // Each task hands back its cell, so a connection the server refused can
@@ -1740,6 +1759,7 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
                 task_limiter.clone(),
                 token.clone(),
                 supports_ranges,
+                wants_file,
                 if_range.clone(),
                 request_headers.clone(),
                 live.clone(),
@@ -1902,13 +1922,22 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
         }
         return Ok(false);
     }
+    // Which connection met the web page doesn't matter to the user.
+    let tidy = |e: String| {
+        if e.ends_with(WEB_PAGE_ERROR) {
+            crate::diag::log(&format!("web page instead of file host={host}"));
+            WEB_PAGE_ERROR.to_string()
+        } else {
+            e
+        }
+    };
     if let Some(e) = first_err {
-        return Err(e);
+        return Err(tidy(e));
     }
     // Every connection ended but a refused range was never adopted: report
     // the refusal rather than finalizing a file with a hole in it.
     if orphans.iter().any(|c| unfinished(c)) {
-        return Err(last_conn_err.unwrap_or_else(|| "connections refused".into()));
+        return Err(last_conn_err.map_or_else(|| "connections refused".into(), tidy));
     }
 
     // A no-range server may have served a different byte count than the
@@ -1983,6 +2012,74 @@ struct ProbeResult {
     etag: Option<String>,
     last_modified: Option<String>,
     content_type: Option<String>,
+    /// The answer is a web page: a sign-in form, an error, an expired link.
+    web_page: bool,
+}
+
+/// Shown on the download, so it says what to do next. The UI looks for
+/// "web page" to offer "Paste a new address" (utils.ts).
+const WEB_PAGE_ERROR: &str =
+    "The link opened a web page, not the file. It may have expired, or the site may need you to sign in.";
+
+/// Whether a download by this name should be a file rather than a web page.
+/// Page types may really be pages, and a name with no extension says nothing.
+fn expects_file(name: &str) -> bool {
+    const PAGES: [&str; 11] = [
+        "html", "htm", "xhtml", "shtml", "mhtml", "php", "asp", "aspx", "jsp", "do", "cgi",
+    ];
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| !PAGES.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+fn says_html(headers: &header::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .is_some_and(|v| v == "text/html" || v == "application/xhtml+xml")
+}
+
+/// Whether content starts the way browsers recognise HTML (the WHATWG MIME
+/// sniffing list, plus <meta> for redirect pages). The label alone proves
+/// little: some servers send every file as text/html.
+fn looks_like_html(start: &[u8]) -> bool {
+    const TAGS: [&str; 18] = [
+        "<!doctype html", "<html", "<head", "<script", "<iframe", "<h1", "<div", "<font",
+        "<table", "<a", "<style", "<title", "<b", "<body", "<br", "<p", "<meta", "<!--",
+    ];
+    let start = start.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(start);
+    let start = &start[..start.len().min(1024)];
+    let text = String::from_utf8_lossy(start).to_ascii_lowercase();
+    let text = text.trim_start();
+    if text.starts_with("<?xml") {
+        return text.contains("<html") || text.contains("<!doctype html");
+    }
+    TAGS.iter().any(|tag| {
+        text.strip_prefix(tag).is_some_and(|rest| {
+            *tag == "<!--" || rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '>')
+        })
+    })
+}
+
+/// Reads the start of an answer labelled HTML to see whether it really is a
+/// web page. Uses up the response's body.
+async fn is_web_page(resp: &mut reqwest::Response) -> bool {
+    if !says_html(resp.headers()) {
+        return false;
+    }
+    let mut start = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while start.len() < 1024 {
+            match resp.chunk().await {
+                Ok(Some(c)) => start.extend_from_slice(&c),
+                _ => break,
+            }
+        }
+    })
+    .await;
+    looks_like_html(&start)
 }
 
 /// Give downloads that arrived without a Referer (manual adds, direct URL
@@ -2135,6 +2232,7 @@ async fn probe_url(
     let etag = header_str(header::ETAG);
     let last_modified = header_str(header::LAST_MODIFIED);
     let content_type = header_str(header::CONTENT_TYPE);
+    let labelled_html = says_html(resp.headers());
     if status == reqwest::StatusCode::PARTIAL_CONTENT {
         // Content-Range: bytes 0-0/123456
         let size = resp
@@ -2144,6 +2242,16 @@ async fn probe_url(
             .and_then(|v| v.rsplit('/').next())
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
+        // One byte is too little to judge by, so ask for a few more.
+        let web_page = labelled_html
+            && match with_headers(client.get(url), request_headers)
+                .header(header::RANGE, "bytes=0-1023")
+                .send()
+                .await
+            {
+                Ok(mut r) => r.status().is_success() && is_web_page(&mut r).await,
+                Err(_) => false,
+            };
         Ok(ProbeResult {
             size,
             supports_ranges: size > 0,
@@ -2151,6 +2259,7 @@ async fn probe_url(
             etag,
             last_modified,
             content_type,
+            web_page,
         })
     } else {
         let size = resp.content_length().unwrap_or(0);
@@ -2165,6 +2274,7 @@ async fn probe_url(
                 .get(header::ACCEPT_RANGES)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+        let web_page = is_web_page(&mut resp).await;
         Ok(ProbeResult {
             size,
             supports_ranges,
@@ -2172,6 +2282,7 @@ async fn probe_url(
             etag,
             last_modified,
             content_type,
+            web_page,
         })
     }
 }
@@ -2381,6 +2492,8 @@ async fn download_segment(
     task_limiter: Arc<RateLimiter>,
     token: CancellationToken,
     supports_ranges: bool,
+    // The name says this is a file, so a web page can't be it.
+    wants_file: bool,
     if_range: Option<String>,
     request_headers: Arc<Vec<(String, String)>>,
     // Connections of this download currently running, this one included.
@@ -2477,6 +2590,11 @@ async fn download_segment(
             }
         };
         if supports_ranges && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            // Counts as a refused connection: some file hosts answer one
+            // connection too many with a page, and the others can carry on.
+            if wants_file && is_web_page(&mut resp).await {
+                return Err(format!("segment {index}: {WEB_PAGE_ERROR}"));
+            }
             return Err(format!("segment {index}: server ignored range request"));
         }
         if !supports_ranges {
@@ -2487,6 +2605,8 @@ async fn download_segment(
             // so a clean EOF genuinely means the body is complete.
             body_expected = resp.content_length().filter(|cl| *cl > 0);
         }
+        // Without ranges nothing but the content tells a page from the file.
+        let mut check_page = !supports_ranges && wants_file && says_html(resp.headers());
 
         let file = tokio::fs::OpenOptions::new()
             .write(true)
@@ -2527,6 +2647,9 @@ async fn download_segment(
             };
             match chunk {
                 Some(bytes) => {
+                    if std::mem::take(&mut check_page) && looks_like_html(&bytes) {
+                        return Err(format!("segment {index}: {WEB_PAGE_ERROR}"));
+                    }
                     limiter.acquire(bytes.len() as u64, &token).await;
                     task_limiter.acquire(bytes.len() as u64, &token).await;
                     let expected = if supports_ranges {
@@ -2820,7 +2943,11 @@ pub fn sanitize_filename(name: &str) -> String {
 
 fn filename_from_url(url: &str) -> String {
     let no_query = url.split(['?', '#']).next().unwrap_or(url);
-    let last = no_query.rsplit('/').next().unwrap_or("");
+    // "https://example.com" has no path, so its last piece is the site itself.
+    let path = no_query.split_once("://").map_or(no_query, |(_, rest)| {
+        rest.split_once('/').map_or("", |(_, path)| path)
+    });
+    let last = path.rsplit('/').next().unwrap_or("");
     let decoded = percent_decode(last);
     let name = sanitize_filename(&decoded);
     if name == "download" || name.is_empty() {
@@ -2879,6 +3006,106 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_name_or_no_extension_may_be_a_page() {
+        for n in ["a.zip", "Setup.EXE", "README.md", "x.tar.gz", "clip.mp4"] {
+            assert!(expects_file(n), "{n}");
+        }
+        for n in ["index.html", "a.HTM", "get.php", "download", "", ".hidden"] {
+            assert!(!expects_file(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn html_is_recognised_by_its_start() {
+        for s in [
+            "<!DOCTYPE html><html>",
+            "\r\n  <html lang=\"en\">",
+            "\u{feff}<!doctype HTML>",
+            "<!-- login --><html>",
+            "<br />\n<b>Warning</b>",
+            "<meta http-equiv=\"refresh\">",
+            "<?xml version=\"1.0\"?><!DOCTYPE html PUBLIC>",
+        ] {
+            assert!(looks_like_html(s.as_bytes()), "{s}");
+        }
+        for s in [
+            &b"PK\x03\x04\x14\x00"[..],
+            b"MZ\x90\x00",
+            b"%PDF-1.7",
+            b"",
+            b"plain text <html>",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\">",
+            b"<?xml version=\"1.0\"?><rss>",
+            b"<binary",
+        ] {
+            assert!(!looks_like_html(s), "{s:?}");
+        }
+    }
+
+    /// One answer per path, one connection per request.
+    async fn page_server() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let path = req.split(' ').nth(1).unwrap_or("").to_string();
+                const PAGE: &str = "<!DOCTYPE html><title>Sign in</title>";
+                let (kind, body) = match path.as_str() {
+                    "/expired.zip" | "/static.zip" => ("text/html; charset=utf-8", PAGE),
+                    "/mislabelled.zip" => ("text/html", "PK\u{3}\u{4}not a page"),
+                    _ => ("application/zip", "PK\u{3}\u{4}zip"),
+                };
+                // "/static.zip" is a page served by a host that knows ranges.
+                let one_byte = req.contains("range: bytes=0-0");
+                let head = if path == "/static.zip" && req.contains("range:") {
+                    let len = if one_byte { 1 } else { body.len() };
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {len}\r\n",
+                        len - 1,
+                        body.len()
+                    )
+                } else {
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len())
+                };
+                let body = if path == "/static.zip" && one_byte { &body[..1] } else { body };
+                let _ = s
+                    .write_all(
+                        format!("{head}Content-Type: {kind}\r\nConnection: close\r\n\r\n{body}")
+                            .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn the_probe_tells_a_page_from_a_mislabelled_file() {
+        let base = page_server().await;
+        let client = reqwest::Client::new();
+        for (path, page) in [
+            ("expired.zip", true),
+            ("static.zip", true),
+            ("mislabelled.zip", false),
+            ("real.zip", false),
+        ] {
+            let p = probe_url(&client, &format!("{base}/{path}"), &[]).await.unwrap();
+            assert_eq!(p.web_page, page, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_web_page_is_not_retried_and_only_costs_its_own_connection() {
+        assert!(!is_retryable(WEB_PAGE_ERROR));
+        assert!(is_connection_error(&format!("segment 3: {WEB_PAGE_ERROR}")));
+        assert!(!is_refusal(WEB_PAGE_ERROR));
+    }
 
     fn resumable(size: u64, etag: Option<&str>, date: Option<&str>) -> Download {
         Download {
@@ -3151,6 +3378,9 @@ mod tests {
             "My File.zip"
         );
         assert_eq!(filename_from_url("https://x.com/"), "download");
+        assert_eq!(filename_from_url("https://x.com"), "download");
+        assert_eq!(filename_from_url("https://x.com?file=a.zip"), "download");
+        assert_eq!(filename_from_url("https://x.com/a.zip"), "a.zip");
     }
 
     #[test]

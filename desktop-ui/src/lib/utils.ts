@@ -42,9 +42,10 @@ export function categoryForType(
 
 // Errors that usually mean the address stopped working (signed links that
 // expired, a session that ended) rather than a network problem. Matches
-// both "server returned 403 Forbidden" and reqwest's "(410 Gone)" wording.
+// both "server returned 403 Forbidden" and reqwest's "(410 Gone)" wording,
+// and the engine's "The link opened a web page, not the file".
 export function looksLikeExpiredLink(error: string | null | undefined): boolean {
-  return !!error && /\b(401|403|404|410)\b/.test(error);
+  return !!error && /\b(401|403|404|410)\b|opened a web page/.test(error);
 }
 
 export function formatETA(seconds: number): string {
