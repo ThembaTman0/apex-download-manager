@@ -22,7 +22,7 @@ export type Phase = {
   items: Item[];
 };
 
-export const UPDATED = "25 December 2026";
+export const UPDATED = "26 December 2026";
 
 export const PHASES: Phase[] = [
   {
@@ -125,6 +125,19 @@ export const PHASES: Phase[] = [
       { text: "Keep progress when a link expires", done: true },
       { text: "Security review fixes, incl. an encrypted proxy password on Windows", done: true },
       { text: "The pairing prompt says which extension is asking", done: true },
+    ],
+  },
+  {
+    id: "1.2.7",
+    title: "1.2.7",
+    when: "After 1.2.6",
+    status: "next",
+    summary: "Real separate connections, and no long wait at the end.",
+    items: [
+      { text: "Every connection is a real one, also on HTTP/2 sites", done: true },
+      { text: "Free connections take over the last pieces of slow ones", done: true },
+      { text: "A connection that goes silent is replaced", done: true },
+      { text: "100% is only shown when the file is finished", done: true },
     ],
   },
   {
