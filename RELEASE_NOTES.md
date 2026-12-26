@@ -1,20 +1,20 @@
-Resume follows your queue order, small files stay in the browser, and missing files are easier to deal with.
-
-**Fixes**
-
-- Resume All, Retry Failed and resuming a selection now start downloads in queue order, instead of newest first. (#75)
-- Apex only remembers a host's connection limit when the server actually refuses a connection, so a brief Wi-Fi drop no longer slows a site down for an hour. Each new download from that host also tries one extra connection, so a host that allows more gets noticed on its own. (#74)
-- The progress window no longer sits under the "Download complete" notification in the same corner.
-- Opening a download whose file was moved or deleted now says so plainly, instead of showing a Windows error code. Show in Folder opens the folder it was saved to.
+Your PC stays awake while Apex downloads, an expired link no longer costs you your progress, and security is tighter.
 
 **New**
 
-- Small files stay in the browser. Downloads under 2 MB are left to the browser, which saves them faster than an approval prompt. Change the limit or turn it off in Settings > Browser > Small files. "Download with Apex" from the right-click menu always uses Apex.
-- Shift+click selects every download between two rows.
-- Right-click a download whose file is missing to Download Again or Remove from List.
-- Ctrl + and Ctrl - zoom the window, Ctrl 0 resets it. Apex remembers the zoom.
+- Apex keeps your PC awake while it downloads. The screen can still turn off, closing a laptop's lid still puts it to sleep, and on battery some laptops may sleep anyway. This is on by default. Change it in Settings > General > Keep awake.
 
-**Improvements**
+**Fixes**
 
-- Error messages now hide themselves once you've had time to read them, and wait while your mouse is on them or Apex is in the background.
-- The error message sits neatly inside the window and its close button is easier to hit.
+- When a link has expired, many sites answer with a sign-in page. Apex used to start the download over and save that page under the file's name. Now it keeps your progress, tells you what happened, and lets you paste a new link to carry on. The browser prompt warns you as well.
+- A link to a website's front page, such as https://example.com, is saved as a web page instead of a file called "example.com".
+
+**Security**
+
+- The proxy password is now encrypted on Windows, and other programs can no longer read it while Apex downloads a video. If you move Apex's data to another PC or Windows account, type the password in again.
+- When a browser extension asks to connect, Apex says which one it is, and warns you if it isn't the official one from the Chrome or Edge store. Firefox doesn't tell Apex which extension is asking.
+- File names can no longer hide what a file really is. Invisible characters that make a program look like a document are removed, and shortcuts and similar files that Windows acts on by itself get ".download" added to their name.
+- A video's title can no longer put the file outside the folder you chose.
+- A website can no longer pose as your own PC to talk to Apex.
+- On Linux, other users of the same computer can no longer read Apex's data.
+- The libraries Apex is built on are updated, which fixes every security problem known in them.
