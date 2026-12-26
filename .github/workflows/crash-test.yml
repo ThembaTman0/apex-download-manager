@@ -68,6 +68,13 @@ jobs:
         working-directory: desktop-ui
         run: node scripts/crash-resume-test.mjs --kills 3 --expired-link
 
+      # Most big hosts speak HTTP/2, where requests from one HTTP client share
+      # one TCP connection and nothing shows it. Fails unless Apex's 8
+      # connections are 8 real ones.
+      - name: Same, over HTTP/2, counting the real connections
+        working-directory: desktop-ui
+        run: node scripts/crash-resume-test.mjs --kills 2 --h2 --size-mb 128
+
       # A file host that serves only 2 connections at once and answers the rest
       # with 503 (#74). Long enough (about 2 minutes) that refused connections
       # outlast every retry: before the fix the whole download failed. A second

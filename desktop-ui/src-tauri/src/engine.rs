@@ -132,9 +132,9 @@ pub struct DownloadManager {
     /// Per-download limiters for running tasks, so a limit change applies to
     /// an in-flight download immediately.
     task_limiters: Arc<Mutex<HashMap<String, Arc<RateLimiter>>>>,
-    /// Rebuilt when the proxy setting changes; running tasks keep the client
-    /// they started with, new ones pick up the fresh one.
-    client: Arc<Mutex<reqwest::Client>>,
+    /// Replaced when the proxy setting changes; running tasks keep the clients
+    /// they started with, new ones pick up the new set.
+    clients: Arc<Mutex<Arc<Clients>>>,
     /// Ordered so the approval window shows captures in arrival order.
     pending_captures: Arc<Mutex<Vec<PendingCapture>>>,
     /// Downloads shown in the progress window, in the order they started.
@@ -156,7 +156,7 @@ pub struct DownloadManager {
 /// browser's UA via request_headers.
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
-/// Build the shared HTTP client, optionally routed through a proxy
+/// Build an HTTP client, optionally routed through a proxy
 /// (http://, https:// or socks5://, with optional user:pass@).
 ///
 /// rustls rather than the platform TLS: Cloudflare's bot scoring 403s the
@@ -181,6 +181,73 @@ pub(crate) fn build_client(proxy_url: &str) -> Result<reqwest::Client, String> {
     builder.build().map_err(|e| e.to_string())
 }
 
+/// Gives every connection an HTTP client of its own.
+///
+/// Requests that share a client also share one TCP connection wherever the
+/// server speaks HTTP/2, as most big hosts do, so "8 connections" to them were
+/// really one. Offering only HTTP/1.1 would keep them apart too, but some
+/// sites refuse that (CurseForge and Nexus Mods answer 403).
+///
+/// A client whose connection ended well is kept for the next one to the same
+/// host, which then starts without the TCP and TLS handshakes.
+pub(crate) struct Clients {
+    proxy_url: String,
+    /// Oldest first, each with the host it last talked to.
+    idle: Mutex<Vec<(String, reqwest::Client)>>,
+}
+
+/// Idle clients to keep: enough for one download at the highest setting.
+const MAX_IDLE_CLIENTS: usize = 32;
+
+impl Clients {
+    /// Fails on a proxy address that isn't valid.
+    fn new(proxy_url: &str) -> Result<Self, String> {
+        build_client(proxy_url)?;
+        Ok(Clients {
+            proxy_url: proxy_url.to_string(),
+            idle: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// A client that has no connection yet. Takes about 3 ms to make.
+    fn fresh(&self) -> Result<reqwest::Client, String> {
+        build_client(&self.proxy_url)
+    }
+
+    /// The client that last talked to this host, or a fresh one.
+    fn take(&self, host: &str) -> Result<reqwest::Client, String> {
+        let kept = {
+            let mut idle = self.idle.lock().unwrap();
+            let at = idle.iter().rposition(|(h, _)| h == host);
+            at.map(|i| idle.remove(i).1)
+        };
+        kept.map_or_else(|| self.fresh(), Ok)
+    }
+
+    /// Keep a client for the next connection to this host. Not one whose
+    /// connection failed or went silent: the next user would inherit that.
+    fn give_back(&self, host: &str, client: reqwest::Client) {
+        let mut idle = self.idle.lock().unwrap();
+        if idle.len() >= MAX_IDLE_CLIENTS {
+            idle.remove(0);
+        }
+        idle.push((host.to_string(), client));
+    }
+
+    /// Ask the server about a file, on a connection the download then reuses.
+    async fn probe(
+        &self,
+        url: &str,
+        request_headers: &[(String, String)],
+    ) -> Result<ProbeResult, String> {
+        let host = host_of(url).unwrap_or_default();
+        let client = self.take(&host)?;
+        let probe = probe_url(&client, url, request_headers).await?;
+        self.give_back(&host, client);
+        Ok(probe)
+    }
+}
+
 impl DownloadManager {
     pub fn new(app: AppHandle) -> Result<Self, String> {
         let data_dir = crate::data_dir(&app)?;
@@ -194,7 +261,7 @@ impl DownloadManager {
         let limiter = Arc::new(RateLimiter::new(settings.speed_limit_kbps * 1024));
         // A saved-but-now-invalid proxy must not brick startup; fall back to
         // a direct connection (Settings still shows the configured value).
-        let client = build_client(&settings.proxy_url).or_else(|_| build_client(""))?;
+        let clients = Clients::new(&settings.proxy_url).or_else(|_| Clients::new(""))?;
         Ok(DownloadManager {
             app,
             db: Arc::new(Mutex::new(db)),
@@ -202,7 +269,7 @@ impl DownloadManager {
             settings: Arc::new(Mutex::new(settings)),
             limiter,
             task_limiters: Arc::new(Mutex::new(HashMap::new())),
-            client: Arc::new(Mutex::new(client)),
+            clients: Arc::new(Mutex::new(Arc::new(clients))),
             pending_captures: Arc::new(Mutex::new(Vec::new())),
             progress_tracked: Arc::new(Mutex::new(Vec::new())),
             progress_from_minimize: Arc::new(AtomicBool::new(false)),
@@ -219,7 +286,7 @@ impl DownloadManager {
             settings: self.settings.clone(),
             limiter: self.limiter.clone(),
             task_limiters: self.task_limiters.clone(),
-            client: self.client.clone(),
+            clients: self.clients.clone(),
             pending_captures: self.pending_captures.clone(),
             progress_tracked: self.progress_tracked.clone(),
             progress_from_minimize: self.progress_from_minimize.clone(),
@@ -257,10 +324,10 @@ impl DownloadManager {
             offpeak_end_min: s.offpeak_end_min.min(24 * 60 - 1),
             ..s
         };
-        // Validate + rebuild the client before persisting, so a bad proxy URL
+        // Validate + replace the clients before persisting, so a bad proxy URL
         // is rejected at save time instead of failing every download.
         if s.proxy_url != self.settings.lock().unwrap().proxy_url {
-            *self.client.lock().unwrap() = build_client(&s.proxy_url)?;
+            *self.clients.lock().unwrap() = Arc::new(Clients::new(&s.proxy_url)?);
         }
         self.db.lock().unwrap().save_settings(&s)?;
         *self.settings.lock().unwrap() = s.clone();
@@ -571,10 +638,10 @@ impl DownloadManager {
                 None => return,
             }
         };
-        let client = self.client.lock().unwrap().clone();
+        let clients = self.clients.lock().unwrap().clone();
         let probe = match tokio::time::timeout(
             Duration::from_secs(15),
-            probe_url(&client, &url, &headers),
+            clients.probe(&url, &headers),
         )
         .await
         {
@@ -839,9 +906,8 @@ impl DownloadManager {
     /// leave small files to the browser. None when unknown or slow, in which
     /// case the capture goes ahead as usual.
     pub async fn capture_size(&self, url: &str, headers: &[(String, String)]) -> Option<u64> {
-        let client = self.client.lock().unwrap().clone();
-        match tokio::time::timeout(Duration::from_secs(4), probe_url(&client, url, headers)).await
-        {
+        let clients = self.clients.lock().unwrap().clone();
+        match tokio::time::timeout(Duration::from_secs(4), clients.probe(url, headers)).await {
             Ok(Ok(p)) if p.size > 0 => Some(p.size),
             _ => None,
         }
@@ -1208,7 +1274,7 @@ impl DownloadManager {
             settings: self.settings.clone(),
             limiter: self.limiter.clone(),
             task_limiter,
-            client: self.client.lock().unwrap().clone(),
+            clients: self.clients.lock().unwrap().clone(),
             cancel: cancel.clone(),
             removing: removing.clone(),
             pausing: pausing.clone(),
@@ -1300,7 +1366,7 @@ pub(crate) struct TaskCtx {
     pub(crate) limiter: Arc<RateLimiter>,
     /// This download's own cap, on top of the global limiter.
     pub(crate) task_limiter: Arc<RateLimiter>,
-    pub(crate) client: reqwest::Client,
+    pub(crate) clients: Arc<Clients>,
     pub(crate) cancel: CancellationToken,
     pub(crate) removing: Arc<AtomicBool>,
     /// Set by pause(): progress reports say Pausing until the task stops.
@@ -1541,14 +1607,14 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
     let has_progress = d.segment_states.iter().any(|s| s.downloaded > 0);
     if has_progress {
         if let Some(validator) = d.etag.clone().or_else(|| d.last_modified.clone()) {
-            let check = with_headers(ctx.client.get(&d.url), &d.request_headers)
+            let client = ctx.clients.take(&host)?;
+            let check = with_headers(client.get(&d.url), &d.request_headers)
                 .header(header::RANGE, "bytes=0-0")
                 .header(header::IF_RANGE, validator)
-                .send()
-                .await;
+                .send();
             let verdict = tokio::select! {
                 _ = ctx.cancel.cancelled() => return Ok(false),
-                r = async { check } => match r {
+                r = check => match r {
                     Ok(mut resp) => {
                         let h = resp.headers();
                         let text = |name: header::HeaderName| {
@@ -1575,6 +1641,8 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
                             crate::diag::log(&format!("web page instead of file host={host}"));
                             return Err(WEB_PAGE_ERROR.into());
                         }
+                        drop(resp);
+                        ctx.clients.give_back(&host, client);
                         v
                     }
                     Err(e) => {
@@ -1612,7 +1680,7 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
     if d.segment_states.is_empty() {
         let probe = tokio::select! {
             _ = ctx.cancel.cancelled() => return Ok(false),
-            p = probe_url(&ctx.client, &d.url, &d.request_headers) => p?,
+            p = ctx.clients.probe(&d.url, &d.request_headers) => p?,
         };
         d.size_bytes = probe.size;
         d.supports_ranges = probe.supports_ranges;
@@ -1730,7 +1798,8 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
     let mut set: tokio::task::JoinSet<(Arc<SegCell>, Result<(), String>)> =
         tokio::task::JoinSet::new();
     let spawn_worker = {
-        let client = ctx.client.clone();
+        let clients = ctx.clients.clone();
+        let host = host.clone();
         let url = d.url.clone();
         let tmp = tmp.clone();
         let limiter = ctx.limiter.clone();
@@ -1750,7 +1819,8 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
             let live = live.clone();
             live.fetch_add(1, Ordering::SeqCst);
             let fut = download_segment(
-                client.clone(),
+                clients.clone(),
+                host.clone(),
                 url.clone(),
                 tmp.clone(),
                 cell,
@@ -2483,7 +2553,8 @@ async fn flush_segment<W: AsyncWrite + Unpin>(
 
 #[allow(clippy::too_many_arguments)]
 async fn download_segment(
-    client: reqwest::Client,
+    clients: Arc<Clients>,
+    host: String,
     url: String,
     tmp: PathBuf,
     cell: Arc<SegCell>,
@@ -2515,6 +2586,8 @@ async fn download_segment(
         return Ok(());
     }
 
+    // This connection's own client: see `Clients`.
+    let mut client = clients.take(&host)?;
     let mut attempts: u32 = 0;
     // Set when a 503/429 said how long to wait; replaces the backoff once.
     let mut server_wait: Option<Duration> = None;
@@ -2631,6 +2704,9 @@ async fn download_segment(
                     // Stalled for 60s - retry from the current offset. Flush
                     // first so the retry request starts at bytes we kept.
                     flush_segment(&mut file, &cell, &mut durable, done, index).await?;
+                    // Over HTTP/2 the retry would go out on the silent
+                    // connection again; a fresh client opens a new one.
+                    client = clients.fresh()?;
                     if attempts >= 4 {
                         return Err(format!("segment {index}: connection stalled"));
                     }
@@ -2663,7 +2739,7 @@ async fn download_segment(
                     let bytes = if let Some(exp) = expected {
                         if done >= exp {
                             flush_segment(&mut file, &cell, &mut durable, done, index).await?;
-                            return Ok(());
+                            break 'attempt;
                         }
                         let remaining = exp - done;
                         if (bytes.len() as u64) > remaining {
@@ -2707,7 +2783,7 @@ async fn download_segment(
                                 // any stale tail past the real body.
                                 let _ = file.get_mut().set_len(done).await;
                             }
-                            return Ok(());
+                            break 'attempt;
                         }
                     }
                 }
@@ -2729,13 +2805,18 @@ async fn download_segment(
                             if !supports_ranges {
                                 let _ = file.get_mut().set_len(done).await;
                             }
-                            return Ok(());
+                            break 'attempt;
                         }
                     }
                 }
             }
         }
     }
+    // It ended well, so the next connection to this host can carry on with
+    // it. Not after a pause: people pause a download that hangs, and resuming
+    // on the connection that hung would not help.
+    clients.give_back(&host, client);
+    Ok(())
 }
 
 // ---------- rate limiter ----------
@@ -3098,6 +3179,64 @@ mod tests {
             let p = probe_url(&client, &format!("{base}/{path}"), &[]).await.unwrap();
             assert_eq!(p.web_page, page, "{path}");
         }
+    }
+
+    /// Answers every request with one byte, keeps connections open, and counts
+    /// them.
+    async fn one_byte_server() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/f.bin", l.local_addr().unwrap());
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = opened.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    while s.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/9\r\n\
+                                  Content-Length: 1\r\n\r\nx",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+        (url, opened)
+    }
+
+    #[tokio::test]
+    async fn the_next_connection_to_a_host_carries_on_with_the_last_one() {
+        let (url, opened) = one_byte_server().await;
+        let clients = Clients::new("").unwrap();
+        for _ in 0..3 {
+            assert_eq!(clients.probe(&url, &[]).await.unwrap().size, 9);
+            // The connection is free again a moment after the answer.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_client_is_only_kept_for_its_own_host() {
+        let clients = Clients::new("").unwrap();
+        let hosts = || -> Vec<String> {
+            clients.idle.lock().unwrap().iter().map(|(h, _)| h.clone()).collect()
+        };
+        clients.give_back("a.com", clients.fresh().unwrap());
+        clients.give_back("b.com", clients.fresh().unwrap());
+        clients.take("c.com").unwrap();
+        assert_eq!(hosts(), ["a.com", "b.com"]);
+        clients.take("a.com").unwrap();
+        assert_eq!(hosts(), ["b.com"]);
+        // The oldest makes room.
+        for _ in 0..MAX_IDLE_CLIENTS {
+            clients.give_back("c.com", clients.fresh().unwrap());
+        }
+        assert_eq!(hosts(), vec!["c.com"; MAX_IDLE_CLIENTS]);
     }
 
     #[test]

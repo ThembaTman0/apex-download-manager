@@ -11,14 +11,15 @@
 // Build first:  cd src-tauri; cargo build --features crash-test
 // Run:          node scripts/crash-resume-test.mjs [--kills 8] [--size-mb 256]
 //               [--rate-mb 6] [--exe path] [--seed n] [--flaky-if-range]
-//               [--max-conns n] [--expired-link]
+//               [--max-conns n] [--expired-link] [--h2]
 // #74 check:    --kills 0 --max-conns 2 --size-mb 256 --rate-mb 2 [--second]
 // Quit any running Apex first: single-instance would hand the test off to it.
 
 import { createServer } from "node:http";
+import { createSecureServer } from "node:http2";
 import { createHash } from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, copyFileSync, writeFileSync, existsSync, readdirSync, statSync, createReadStream, rmSync } from "node:fs";
+import { mkdtempSync, copyFileSync, writeFileSync, existsSync, readdirSync, statSync, createReadStream, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -55,6 +56,13 @@ const SECOND = process.argv.includes("--second");
 const EXPIRED = process.argv.includes("--expired-link");
 let expired = false;
 let pagesServed = 0;
+// --h2: serve over HTTP/2, like most big hosts. Requests that share an HTTP
+// client share one TCP connection there without any sign of it, so this counts
+// the real ones. Needs openssl, for a certificate that only this run trusts.
+const H2 = process.argv.includes("--h2");
+const DEFAULT_CONNECTIONS = 8; // Apex's setting when it was never changed
+const busy = new Map(); // TCP connection -> data requests it is serving
+let mostBusy = 0;
 const KILLS = Number(args.kills ?? 8);
 const SIZE = Number(args["size-mb"] ?? 256) * 1024 * 1024;
 const RATE = Number(args["rate-mb"] ?? 6) * 1024 * 1024; // bytes/s, all connections
@@ -97,7 +105,7 @@ async function throttle(n) {
   if (due > 0) await sleep(due);
 }
 
-const server = createServer(async (req, res) => {
+async function serve(req, res) {
   if (!req.url.startsWith("/blob.bin")) return res.writeHead(404).end();
   if (expired) {
     pagesServed++;
@@ -139,6 +147,12 @@ const server = createServer(async (req, res) => {
     res.once("close", () => activeConns--);
   }
   res.on("close", () => (closed = true));
+  if (H2 && end > start) {
+    const tcp = req.stream.session;
+    busy.set(tcp, (busy.get(tcp) ?? 0) + 1);
+    mostBusy = Math.max(mostBusy, busy.size);
+    res.once("close", () => (busy.get(tcp) > 1 ? busy.set(tcp, busy.get(tcp) - 1) : busy.delete(tcp)));
+  }
   let off = start;
   while (off <= end && !closed) {
     const k = Math.floor(off / BLOCK);
@@ -153,7 +167,16 @@ const server = createServer(async (req, res) => {
     await throttle(b.length);
   }
   res.end();
-});
+}
+
+// A certificate for 127.0.0.1, made on the spot. Apex is told to trust it
+// through SSL_CERT_FILE; nothing is installed on the computer.
+function makeCert(dir) {
+  const path = (name) => join(dir, name);
+  writeFileSync(path("tls.cnf"), "[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=Apex crash test\n[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n");
+  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-config", path("tls.cnf"), "-keyout", path("tls.key"), "-out", path("tls.pem")], { stdio: "ignore" });
+  return path;
+}
 
 function killTree(child) {
   if (child.exitCode !== null) return;
@@ -176,11 +199,15 @@ async function main() {
   console.log(`seed ${seed}, ${KILLS} kills, ${SIZE / 1048576} MB at ${RATE / 1048576} MB/s`);
   const want = expectedHash();
 
+  const work = mkdtempSync(join(tmpdir(), "apex-crash-"));
+  const tls = H2 ? makeCert(work) : null;
+  const server = H2
+    ? createSecureServer({ key: readFileSync(tls("tls.key")), cert: readFileSync(tls("tls.pem")) }, serve)
+    : createServer(serve);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   t0 = Date.now();
-  const url = `http://127.0.0.1:${server.address().port}/blob.bin`;
+  const url = `${H2 ? "https" : "http"}://127.0.0.1:${server.address().port}/blob.bin`;
 
-  const work = mkdtempSync(join(tmpdir(), "apex-crash-"));
   const exe = join(work, exeName);
   copyFileSync(EXE, exe);
   writeFileSync(join(work, "portable"), "");
@@ -188,6 +215,7 @@ async function main() {
   const target = join(out, "blob.bin");
   const urls = SECOND ? `${url} ${url}?second` : url;
   const env = { ...process.env, APEX_CRASH_TEST_URL: urls, APEX_CRASH_TEST_DIR: out };
+  if (H2) env.SSL_CERT_FILE = tls("tls.pem");
   const launch = () => spawn(exe, ["--minimized"], { env, stdio: "ignore" });
 
   let kills = 0;
@@ -271,6 +299,11 @@ async function main() {
     console.log(`downloads started from byte 0: ${fromZero}, served ${((sent / SIZE) * 100).toFixed(0)}% of the file size`);
     if (pagesServed === 0) fail("the expired link was never visited");
     if (fromZero > 1) fail(`started from byte 0 ${fromZero} times: an expired link threw the progress away`);
+  }
+  if (H2) {
+    console.log(`most TCP connections carrying data at once: ${mostBusy}`);
+    const expected = Math.min(DEFAULT_CONNECTIONS, MAX_CONNS || Infinity);
+    if (mostBusy < expected) fail(`only ${mostBusy} real connections, expected ${expected}`);
   }
   console.log(`PASS: survived ${kills} kills, SHA-256 ${got}`);
   rmSync(work, { recursive: true, force: true });
