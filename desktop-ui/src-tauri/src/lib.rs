@@ -534,16 +534,25 @@ pub fn run() {
                 }
             });
 
-            // --- Tray tooltip + taskbar progress: how far along the queue is.
-            //     Also keeps the PC awake while something is downloading ---
+            // --- Keep the PC awake while something is downloading. A task of
+            //     its own: on Linux the answer comes from a desktop service
+            //     that can be slow, and the tray must not wait for it ---
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let mut last_tip = String::new();
                 let mut keep_awake = keep_awake::KeepAwake::default();
                 loop {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     let wanted = handle.state::<DownloadManager>().wants_awake();
                     keep_awake.set(wanted).await;
+                }
+            });
+
+            // --- Tray tooltip + taskbar progress: how far along the queue is ---
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut last_tip = String::new();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                     let summary = handle
                         .state::<DownloadManager>()
                         .list()

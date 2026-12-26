@@ -2,6 +2,13 @@
 //! downloading. The screen may still turn off, and a sleep the user asks for
 //! (the Start menu, closing the lid, "When queue finishes") still happens.
 
+use std::future::Future;
+use std::time::Duration;
+
+/// How long the system may take to answer. On Linux a desktop service answers:
+/// it may have to start first, and a stuck one can take minutes or never do.
+const ANSWER_LIMIT: Duration = Duration::from_secs(30);
+
 /// Holds the system's "stay awake" request, and drops it when told to or when
 /// Apex exits.
 #[derive(Default)]
@@ -12,7 +19,19 @@ pub struct KeepAwake {
     request: Option<request::Request>,
 }
 
+/// Stops waiting for a system that doesn't answer, so that the next download
+/// can ask again.
+async fn answer_within<T>(
+    limit: Duration,
+    answer: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(limit, answer)
+        .await
+        .unwrap_or_else(|_| Err(format!("no answer within {limit:?}")))
+}
+
 impl KeepAwake {
+    /// Waits for the system's answer, up to `ANSWER_LIMIT`.
     pub async fn set(&mut self, wanted: bool) {
         if wanted == self.wanted {
             return;
@@ -23,7 +42,7 @@ impl KeepAwake {
             crate::diag::log("keep-awake off");
             return;
         }
-        match request::Request::new().await {
+        match answer_within(ANSWER_LIMIT, request::Request::new()).await {
             Ok(r) => {
                 self.request = Some(r);
                 crate::diag::log("keep-awake on");
@@ -179,6 +198,14 @@ mod tests {
         if !before {
             assert!(!system_required());
         }
+    }
+
+    #[tokio::test]
+    async fn a_system_that_never_answers_is_given_up_on() {
+        let never = std::future::pending::<Result<(), String>>();
+        assert!(answer_within(Duration::from_millis(20), never).await.is_err());
+        let prompt = answer_within(Duration::from_secs(5), async { Ok(7) });
+        assert_eq!(prompt.await, Ok(7));
     }
 
     /// CI has no desktop portal: a refusal must be survivable.
