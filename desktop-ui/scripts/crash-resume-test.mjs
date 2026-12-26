@@ -11,7 +11,7 @@
 // Build first:  cd src-tauri; cargo build --features crash-test
 // Run:          node scripts/crash-resume-test.mjs [--kills 8] [--size-mb 256]
 //               [--rate-mb 6] [--exe path] [--seed n] [--flaky-if-range]
-//               [--max-conns n] [--expired-link] [--h2]
+//               [--max-conns n] [--expired-link] [--h2] [--slow-end]
 // #74 check:    --kills 0 --max-conns 2 --size-mb 256 --rate-mb 2 [--second]
 // Quit any running Apex first: single-instance would hand the test off to it.
 
@@ -63,6 +63,11 @@ const H2 = process.argv.includes("--h2");
 const DEFAULT_CONNECTIONS = 8; // Apex's setting when it was never changed
 const busy = new Map(); // TCP connection -> data requests it is serving
 let mostBusy = 0;
+// --slow-end: once half of the file is out, two connections drop to 10 KB/s
+// and a third goes silent. The others must fetch those pieces too, instead of
+// leaving the download at 99% until the slowest one is done.
+const SLOW_END = process.argv.includes("--slow-end");
+const weak = new Map(); // response -> "slow" or "silent"
 const KILLS = Number(args.kills ?? 8);
 const SIZE = Number(args["size-mb"] ?? 256) * 1024 * 1024;
 const RATE = Number(args["rate-mb"] ?? 6) * 1024 * 1024; // bytes/s, all connections
@@ -155,8 +160,19 @@ async function serve(req, res) {
   }
   let off = start;
   while (off <= end && !closed) {
+    if (SLOW_END && sent > SIZE / 2 && weak.size < 3 && !weak.has(res)) {
+      weak.set(res, weak.size < 2 ? "slow" : "silent");
+    }
+    if (weak.get(res) === "silent") {
+      await sleep(100);
+      continue;
+    }
     const k = Math.floor(off / BLOCK);
-    const b = block(k).subarray(off - k * BLOCK, Math.min(BLOCK, end - k * BLOCK + 1));
+    let b = block(k).subarray(off - k * BLOCK, Math.min(BLOCK, end - k * BLOCK + 1));
+    if (weak.has(res)) {
+      b = b.subarray(0, 2048);
+      await sleep(200);
+    }
     if (!res.write(b)) {
       await new Promise((r) => {
         const done = () => { res.off("drain", done); res.off("close", done); r(); };
@@ -178,13 +194,11 @@ function makeCert(dir) {
   return path;
 }
 
-function killTree(child) {
-  if (child.exitCode !== null) return;
-  if (process.platform === "win32") {
-    try { execFileSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" }); } catch {}
-  } else {
-    child.kill("SIGKILL");
-  }
+// Only Apex itself; its WebView2 processes end on their own. Never use
+// `taskkill /T` here: it finds children by process number alone, and Windows
+// reuses those, so it can close programs that have nothing to do with this.
+function kill(child) {
+  if (child.exitCode === null) child.kill("SIGKILL");
 }
 
 function sha256File(path) {
@@ -232,9 +246,9 @@ async function main() {
     } else {
       await sleep(1500 + rand() * 3000);
     }
-    if (existsSync(target)) { killTree(child); break; }
+    if (existsSync(target)) { kill(child); break; }
     const before = sent;
-    killTree(child);
+    kill(child);
     await new Promise((r) => (child.exitCode !== null ? r() : child.once("exit", r)));
     kills++;
     console.log(`kill ${kills}: ~${(before / 1048576).toFixed(1)} MB served so far`);
@@ -245,7 +259,7 @@ async function main() {
       const until = Date.now() + 20_000;
       while (pagesServed === 0 && Date.now() < until) await sleep(50);
       await sleep(3000); // time to go wrong: reset, or save the page
-      killTree(visit);
+      kill(visit);
       await new Promise((r) => (visit.exitCode !== null ? r() : visit.once("exit", r)));
       expired = false;
       console.log(`expired link: ${pagesServed} sign-in pages served`);
@@ -257,6 +271,7 @@ async function main() {
   const child = launch();
   const deadline = Date.now() + (SIZE / RATE) * 1000 * 3 + 60_000;
   while (!existsSync(target) && Date.now() < deadline) await sleep(250);
+  const waited = (Date.now() - t0 - (SIZE / RATE) * 1000) / 1000;
   const refusedFirst = refused;
   let second = null;
   if (SECOND && existsSync(target)) {
@@ -265,7 +280,7 @@ async function main() {
     while (!(second = done2()) && Date.now() < until) await sleep(250);
   }
   await sleep(1000); // let the completion write settle
-  killTree(child);
+  kill(child);
   server.close();
 
   const fail = (msg) => { console.error(`FAIL: ${msg}\nwork dir kept: ${work}`); process.exit(1); };
@@ -299,6 +314,14 @@ async function main() {
     console.log(`downloads started from byte 0: ${fromZero}, served ${((sent / SIZE) * 100).toFixed(0)}% of the file size`);
     if (pagesServed === 0) fail("the expired link was never visited");
     if (fromZero > 1) fail(`started from byte 0 ${fromZero} times: an expired link threw the progress away`);
+  }
+  if (SLOW_END) {
+    const served = (sent / SIZE) * 100;
+    console.log(`three bad connections: finished ${waited.toFixed(1)} s later than the server could, served ${served.toFixed(0)}% of the file size`);
+    if (weak.size < 3) fail("the bad connections were never exercised; raise --size-mb");
+    if (waited > 20) fail("the download waited for a slow or silent connection");
+    // Every kill loses what wasn't saved yet, so this needs a run without any.
+    if (kills === 0 && served > 115) fail("too much of the file was fetched twice");
   }
   if (H2) {
     console.log(`most TCP connections carrying data at once: ${mostBusy}`);

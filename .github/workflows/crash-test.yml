@@ -75,6 +75,12 @@ jobs:
         working-directory: desktop-ui
         run: node scripts/crash-resume-test.mjs --kills 2 --h2 --size-mb 128
 
+      # Two connections turn slow and one goes silent. Fails if the download
+      # sits at 99% waiting for them.
+      - name: Slow and silent connections don't hold up the end
+        working-directory: desktop-ui
+        run: node scripts/crash-resume-test.mjs --kills 0 --slow-end --size-mb 64
+
       # A file host that serves only 2 connections at once and answers the rest
       # with 503 (#74). Long enough (about 2 minutes) that refused connections
       # outlast every retry: before the fix the whole download failed. A second

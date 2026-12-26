@@ -1,5 +1,5 @@
 import { motion } from "framer-motion";
-import { cn } from "@/lib/utils";
+import { cn, formatPercent } from "@/lib/utils";
 import type { DownloadStatus, Segment } from "@/types";
 import { SegmentMap } from "./SegmentMap";
 
@@ -37,7 +37,7 @@ export function ProgressCell({ progress, status, segments }: Props) {
           />
         </div>
         <span className="text-xs text-ink-muted w-8 text-right tabular-nums">
-          {Math.round(progress)}%
+          {formatPercent(progress)}
         </span>
       </div>
       {/* Glanceable extra - dropped at narrow widths along with the toolbar

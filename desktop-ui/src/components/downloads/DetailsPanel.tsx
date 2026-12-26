@@ -2,7 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Copy, FolderOpen, Link2, ShieldAlert, X } from "lucide-react";
 import { useDownloadsStore } from "@/stores/downloadsStore";
-import { formatBytes, formatETA, formatSpeed, looksLikeExpiredLink } from "@/lib/utils";
+import {
+  formatBytes,
+  formatETA,
+  formatPercent,
+  formatSpeed,
+  looksLikeExpiredLink,
+} from "@/lib/utils";
 import { StatusBadge } from "./StatusBadge";
 import { ConnectionList, SegmentMap } from "./SegmentMap";
 import type { DownloadStatus, Segment } from "@/types";
@@ -129,7 +135,7 @@ export function DetailsPanel() {
             </Row>
             <Row label="Downloaded">
               {formatBytes(download.downloadedBytes)}
-              {download.sizeBytes > 0 && ` (${Math.round(download.progress)}%)`}
+              {download.sizeBytes > 0 && ` (${formatPercent(download.progress)})`}
             </Row>
             {download.status === "downloading" && (
               <>

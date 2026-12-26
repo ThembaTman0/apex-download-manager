@@ -10,7 +10,7 @@ import {
   X,
 } from "lucide-react";
 import { backend } from "@/services/backend";
-import { cn, formatBytes, formatSpeed } from "@/lib/utils";
+import { cn, formatBytes, formatPercent, formatSpeed } from "@/lib/utils";
 import type { Download } from "@/types";
 import { LogoBadge } from "@/components/ui/LogoMark";
 
@@ -353,7 +353,7 @@ function SingleView({
       </div>
       <div className="h-px bg-white/[0.06] my-3" />
       <p className="text-[12.5px] truncate">
-        <span className="font-semibold text-ink tabular-nums">{Math.round(d.progress)}%</span>
+        <span className="font-semibold text-ink tabular-nums">{formatPercent(d.progress)}</span>
         <span className="text-ink-muted tabular-nums">
           {" · "}
           {formatBytes(d.downloadedBytes)}
@@ -541,7 +541,7 @@ function ListRow({ d }: { d: Download }) {
           ? "Pausing"
           : d.status === "queued"
           ? "Waiting"
-          : `${Math.round(d.progress)}%`;
+          : formatPercent(d.progress);
   return (
     <div>
       <div className="flex items-center gap-2 text-[12.5px]">

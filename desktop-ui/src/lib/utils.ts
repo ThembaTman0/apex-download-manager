@@ -13,6 +13,11 @@ export function formatBytes(bytes: number): string {
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
 }
 
+// Rounds down, so that 100% means finished: 99.6% is still downloading.
+export function formatPercent(progress: number): string {
+  return `${Math.floor(progress)}%`;
+}
+
 export function formatSpeed(bytesPerSec: number): string {
   return `${formatBytes(bytesPerSec)}/s`;
 }

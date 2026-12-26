@@ -4,10 +4,11 @@ use crate::models::{
     Settings,
 };
 use reqwest::header;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -1792,32 +1793,41 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
     let supports_ranges = d.supports_ranges;
     let wants_file = expects_file(&d.name);
     let request_headers = Arc::new(d.request_headers.clone());
-    let mut next_index: usize = 0;
-    // Each task hands back its cell, so a connection the server refused can
-    // leave its range behind for a healthy connection to adopt (#74).
-    let mut set: tokio::task::JoinSet<(Arc<SegCell>, Result<(), String>)> =
-        tokio::task::JoinSet::new();
-    let spawn_worker = {
+    let mut set: tokio::task::JoinSet<(usize, Result<(), String>)> = tokio::task::JoinSet::new();
+    // The tasks in `set`, by the index they hand back. A connection the server
+    // refused leaves its range here for a healthy connection to adopt (#74).
+    let mut workers: HashMap<usize, Worker> = HashMap::new();
+    let mut spawn_worker = {
         let clients = ctx.clients.clone();
         let host = host.clone();
         let url = d.url.clone();
         let tmp = tmp.clone();
         let limiter = ctx.limiter.clone();
         let task_limiter = ctx.task_limiter.clone();
-        let token = fail_cancel.clone();
-        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let all = fail_cancel.clone();
+        let siblings = Arc::new(Siblings::new());
+        let mut next_index: usize = 0;
         let if_range = if trust_if_range {
             d.etag.clone().or_else(|| d.last_modified.clone())
         } else {
             None
         };
-        move |set: &mut tokio::task::JoinSet<(Arc<SegCell>, Result<(), String>)>,
+        move |set: &mut tokio::task::JoinSet<(usize, Result<(), String>)>,
+              workers: &mut HashMap<usize, Worker>,
               cell: Arc<SegCell>,
-              index: usize| {
-            let token = token.clone();
-            let own = cell.clone();
-            let live = live.clone();
-            live.fetch_add(1, Ordering::SeqCst);
+              // For a helper: the piece it helps with, and whether to do that
+              // on a new connection rather than one that is free.
+              helps: Option<(Arc<SegCell>, bool)>| {
+            let index = next_index;
+            next_index += 1;
+            let all = all.clone();
+            let stop = all.child_token();
+            let siblings = siblings.clone();
+            siblings.live.fetch_add(1, Ordering::SeqCst);
+            let fresh = helps.as_ref().is_some_and(|(_, fresh)| *fresh);
+            let helper = helps.is_some();
+            let worker = Worker::new(cell.clone(), helps.map(|(piece, _)| piece), stop.clone());
+            workers.insert(index, worker);
             let fut = download_segment(
                 clients.clone(),
                 host.clone(),
@@ -1827,26 +1837,28 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
                 index,
                 limiter.clone(),
                 task_limiter.clone(),
-                token.clone(),
+                stop,
                 supports_ranges,
                 wants_file,
                 if_range.clone(),
                 request_headers.clone(),
-                live.clone(),
+                siblings.clone(),
+                fresh,
             );
             set.spawn(async move {
                 let res = fut.await;
-                live.fetch_sub(1, Ordering::SeqCst);
+                siblings.live.fetch_sub(1, Ordering::SeqCst);
                 if let Err(e) = &res {
                     // A disk or protocol failure dooms every connection, so
                     // abort siblings (user-cancel is distinguished later). A
                     // refused or dropped connection only retires itself: the
-                    // monitor decides whether the others can carry on.
-                    if !is_connection_error(e) {
-                        token.cancel();
+                    // monitor decides whether the others can carry on. So does
+                    // a helper, whatever went wrong.
+                    if !helper && !is_connection_error(e) {
+                        all.cancel();
                     }
                 }
-                (own, res)
+                (index, res)
             });
         }
     };
@@ -1869,26 +1881,32 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
                 orphans.push(cell);
                 continue;
             }
-            spawn_worker(&mut set, cell, next_index);
-            next_index += 1;
+            spawn_worker(&mut set, &mut workers, cell, None);
         }
         orphans.reverse(); // adopted with pop(): keep file order
     }
 
     // 4. Monitor progress until every connection settles. Each finished
     //    connection triggers a split of the largest remaining range, keeping
-    //    all allowed connections busy until nothing is worth splitting.
+    //    all allowed connections busy until nothing is worth splitting. From
+    //    then on free connections help with pieces that hold up the end.
     let mut ticker = tokio::time::interval(Duration::from_millis(500));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_bytes: u64 = d.downloaded_bytes;
     let mut last_time = Instant::now();
     let mut speed_ema: f64 = 0.0;
+    // The speed to expect, and how many connections made it: as it was lately
+    // while `all_busy`, which ends when one finds nothing left to split.
+    let mut meter = Meter::new(last_bytes);
+    let (mut usual, mut crew, mut all_busy) = (0.0_f64, 1, true);
     let mut tick_n: u32 = 0;
     let mut first_err: Option<String> = None;
     // `limit` drops to the number of connections still alive when one is
     // refused, so splitting never reopens what was refused.
     let mut limit = wanted.max(1);
     let mut last_conn_err: Option<String> = None;
+    // Off once a helper fails: the server may not want more requests.
+    let mut helping = splittable;
     let unfinished = |c: &SegCell| {
         c.start + c.downloaded.load(Ordering::Relaxed) <= c.end.load(Ordering::Relaxed)
     };
@@ -1897,28 +1915,56 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
         tokio::select! {
             joined = set.join_next() => match joined {
                 None => break,
-                Some(Ok((_, Ok(())))) => {
-                    if splittable && first_err.is_none() && !fail_cancel.is_cancelled() {
-                        // An orphaned range first, then a fresh split if the
-                        // server has shown it tolerates this many connections.
-                        let mut adopted = false;
-                        while let Some(cell) = orphans.pop() {
-                            if unfinished(&cell) {
-                                spawn_worker(&mut set, cell, next_index);
-                                next_index += 1;
-                                adopted = true;
-                                break;
-                            }
-                        }
-                        if !adopted && set.len() < limit {
-                            if let Some(cell) = try_split(&table) {
-                                spawn_worker(&mut set, cell, next_index);
-                                next_index += 1;
-                            }
+                Some(Ok((index, res))) => {
+                    let Some(worker) = workers.remove(&index) else {
+                        continue;
+                    };
+                    worker.credit();
+                    // First one wins: whoever else is on this piece stops.
+                    let covered = splittable && worker.piece().left() == 0;
+                    if covered {
+                        for w in workers.values().filter(|w| w.is_on(worker.piece())) {
+                            w.stop.cancel();
                         }
                     }
-                }
-                Some(Ok((cell, Err(e)))) => {
+                    let failed = match res {
+                        // It only came to help: the connection that had the
+                        // piece before carries on.
+                        Err(e) if worker.helps.is_some() => {
+                            helping = false;
+                            crate::diag::log(&format!(
+                                "helper gave up id={} error={}",
+                                d.id,
+                                crate::diag::redact(&e)
+                            ));
+                            continue;
+                        }
+                        // A helper had the whole piece before this one failed.
+                        Err(e) if covered && is_connection_error(&e) => None,
+                        res => res.err(),
+                    };
+                    let Some(e) = failed else {
+                        if splittable && first_err.is_none() && !fail_cancel.is_cancelled() {
+                            // An orphaned range first, then a fresh split if
+                            // the server has shown it tolerates this many
+                            // connections.
+                            let mut adopted = false;
+                            while let Some(cell) = orphans.pop() {
+                                if unfinished(&cell) {
+                                    spawn_worker(&mut set, &mut workers, cell, None);
+                                    adopted = true;
+                                    break;
+                                }
+                            }
+                            if !adopted && set.len() < limit {
+                                match try_split(&table) {
+                                    Some(cell) => spawn_worker(&mut set, &mut workers, cell, None),
+                                    None => all_busy = false,
+                                }
+                            }
+                        }
+                        continue;
+                    };
                     if splittable
                         && first_err.is_none()
                         && is_connection_error(&e)
@@ -1940,7 +1986,7 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
                             set.len(),
                             crate::diag::redact(&e)
                         ));
-                        orphans.push(cell);
+                        orphans.push(worker.cell);
                         last_conn_err = Some(e);
                     } else if first_err.is_none() {
                         first_err = Some(e);
@@ -1956,8 +2002,12 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
             },
             _ = ticker.tick() => {
                 tick_n += 1;
-                let (segs, total) = snapshot_segments(&table);
                 let now = Instant::now();
+                for w in workers.values_mut() {
+                    w.look(now);
+                    w.credit();
+                }
+                let (segs, total) = snapshot_segments(&table);
                 let dt = now.duration_since(last_time).as_secs_f64();
                 if dt > 0.0 {
                     let inst = (total.saturating_sub(last_bytes)) as f64 / dt;
@@ -1973,6 +2023,40 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
                     let _ = ctx.db.lock().unwrap().upsert_download(d);
                 }
                 let _ = ctx.app.emit(EVENT_CHANGED, &*d);
+
+                meter.look(now, total);
+                let (lately, _) = meter.speed(LATELY);
+                if all_busy {
+                    (usual, crew) = (lately, set.len().max(1));
+                } else {
+                    // A small file can run out of pieces before it is at speed.
+                    usual = usual.max(lately);
+                }
+                // Connections are free, because nothing is left to split, and
+                // the download has dropped below half of its usual speed: it
+                // is waiting for pieces on slow or silent connections. Free
+                // ones fetch those too, and whoever has a piece first wins.
+                if helping
+                    && !all_busy
+                    && set.len() < limit
+                    && orphans.is_empty()
+                    && first_err.is_none()
+                    && !fail_cancel.is_cancelled()
+                    && speed_ema < usual / 2.0
+                {
+                    for (piece, on_it) in held_up(&workers, usual / crew as f64) {
+                        if set.len() >= limit {
+                            break;
+                        }
+                        crate::diag::log(&format!(
+                            "helping with a slow piece id={} left={} connections_on_it={on_it}",
+                            d.id,
+                            piece.left()
+                        ));
+                        let cell = Arc::new(piece.rest());
+                        spawn_worker(&mut set, &mut workers, cell, Some((piece, on_it > 1)));
+                    }
+                }
             }
         }
     }
@@ -2004,9 +2088,10 @@ async fn drive_download(ctx: &TaskCtx, d: &mut Download) -> Result<bool, String>
     if let Some(e) = first_err {
         return Err(tidy(e));
     }
-    // Every connection ended but a refused range was never adopted: report
-    // the refusal rather than finalizing a file with a hole in it.
-    if orphans.iter().any(|c| unfinished(c)) {
+    // Every connection ended but a range is missing, because a refused one was
+    // never adopted: report the refusal rather than finalizing a file with a
+    // hole in it.
+    if splittable && unfinished_count(&table) > 0 {
         return Err(last_conn_err.map_or_else(|| "connections refused".into(), tidy));
     }
 
@@ -2399,7 +2484,212 @@ struct SegCell {
     downloaded: AtomicU64,
 }
 
+impl SegCell {
+    /// Bytes still missing.
+    fn left(&self) -> u64 {
+        let next = self.start + self.downloaded.load(Ordering::Relaxed);
+        self.end.load(Ordering::Relaxed).saturating_add(1).saturating_sub(next)
+    }
+
+    /// The part still missing, as a cell of its own.
+    fn rest(&self) -> SegCell {
+        SegCell {
+            start: self.start + self.downloaded.load(Ordering::Relaxed),
+            end: AtomicU64::new(self.end.load(Ordering::Relaxed)),
+            downloaded: AtomicU64::new(0),
+        }
+    }
+
+    /// Record that its first `on_disk` bytes have reached the file.
+    ///
+    /// Never more than its length: a re-split can move the end below bytes
+    /// already written, and the segment that took over the tail counts those.
+    /// Never less than before: with two connections on one piece, the one
+    /// that is behind reports as well.
+    fn publish(&self, on_disk: u64) {
+        let len = self.end.load(Ordering::Relaxed).saturating_add(1).saturating_sub(self.start);
+        let _ = self
+            .downloaded
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |before| {
+                Some(before.max(on_disk).min(len))
+            });
+    }
+}
+
 type SegTable = Arc<Mutex<Vec<Arc<SegCell>>>>;
+
+/// Measures speed from the progress at the last few looks, oldest first.
+struct Meter(VecDeque<(Instant, u64)>);
+
+/// How far back a meter remembers.
+const LOOK_BACK: Duration = Duration::from_secs(60);
+
+/// What counts as lately for the speed of a whole download: long enough to
+/// even out, short enough to notice that the line has become slower.
+const LATELY: Duration = Duration::from_secs(5);
+
+impl Meter {
+    fn new(bytes: u64) -> Self {
+        Meter(VecDeque::from([(Instant::now(), bytes)]))
+    }
+
+    fn look(&mut self, now: Instant, bytes: u64) {
+        self.0.push_back((now, bytes));
+        while now.duration_since(self.0[0].0) > LOOK_BACK {
+            self.0.pop_front();
+        }
+    }
+
+    /// Bytes per second over the last `span`, and the time that was really
+    /// looked at: less than `span` while the meter is new.
+    fn speed(&self, span: Duration) -> (f64, Duration) {
+        let (now, bytes) = self.0[self.0.len() - 1];
+        let past = self.0.iter().rev().find(|(t, _)| now.duration_since(*t) >= span);
+        let (since, before) = *past.unwrap_or(&self.0[0]);
+        let over = now.duration_since(since);
+        let gained = bytes.saturating_sub(before) as f64;
+        (gained / over.as_secs_f64().max(0.001), over)
+    }
+}
+
+/// A running connection, as the monitor sees it.
+struct Worker {
+    /// What it fetches. A helper has a cell of its own, outside the table.
+    cell: Arc<SegCell>,
+    /// Set on a helper: the piece it fetches a second time, because the
+    /// connection that has it is slow.
+    helps: Option<Arc<SegCell>>,
+    stop: CancellationToken,
+    meter: Meter,
+}
+
+/// A connection is judged by its speed over at least this long...
+const SPEED_WINDOW: Duration = Duration::from_secs(2);
+
+/// ...and over the time in which it should have received this many bytes. Data
+/// comes in chunks of up to 16 KB, which are seconds apart at a low speed.
+const SPEED_SAMPLE: f64 = 128.0 * 1024.0;
+
+/// Connections that may be busy with the same piece, helpers included.
+const MAX_ON_ONE_PIECE: usize = 3;
+
+impl Worker {
+    fn new(cell: Arc<SegCell>, helps: Option<Arc<SegCell>>, stop: CancellationToken) -> Self {
+        let meter = Meter::new(cell.downloaded.load(Ordering::Relaxed));
+        Worker { cell, helps, stop, meter }
+    }
+
+    /// The piece of the file it works on: a cell from the table.
+    fn piece(&self) -> &Arc<SegCell> {
+        self.helps.as_ref().unwrap_or(&self.cell)
+    }
+
+    fn is_on(&self, piece: &Arc<SegCell>) -> bool {
+        Arc::ptr_eq(self.piece(), piece)
+    }
+
+    /// Count what a helper has fetched as progress of the piece. It started
+    /// where that progress stood, so there is no gap in between.
+    fn credit(&self) {
+        if let Some(piece) = &self.helps {
+            let fetched = self.cell.downloaded.load(Ordering::Relaxed);
+            piece.publish(self.cell.start - piece.start + fetched);
+        }
+    }
+
+    fn look(&mut self, now: Instant) {
+        self.meter.look(now, self.cell.downloaded.load(Ordering::Relaxed));
+    }
+
+    /// Below half the usual speed, and more than two seconds from done. False
+    /// while it is too new to tell.
+    fn is_slow(&self, usual: f64) -> bool {
+        let enough = SPEED_WINDOW.max(Duration::from_secs_f64(SPEED_SAMPLE / usual.max(1.0)));
+        let (speed, watched) = self.meter.speed(enough);
+        watched >= enough && speed < usual / 2.0 && self.cell.left() as f64 > speed * 2.0
+    }
+}
+
+/// The pieces that keep a download waiting, longest wait ahead first: every
+/// connection on them is slow or silent. With the number of those. Only pieces
+/// too small to split, so there is never much to fetch twice.
+fn held_up(workers: &HashMap<usize, Worker>, usual: f64) -> Vec<(Arc<SegCell>, usize)> {
+    let mut pieces: Vec<(Arc<SegCell>, usize)> = workers
+        .values()
+        .filter(|w| w.helps.is_none() && w.cell.left() < 2 * MIN_SEGMENT_BYTES)
+        .filter_map(|w| {
+            let on_it: Vec<&Worker> = workers.values().filter(|o| o.is_on(&w.cell)).collect();
+            let stuck = on_it.len() < MAX_ON_ONE_PIECE && on_it.iter().all(|o| o.is_slow(usual));
+            stuck.then(|| (w.cell.clone(), on_it.len()))
+        })
+        .collect();
+    pieces.sort_by_key(|(piece, _)| std::cmp::Reverse(piece.left()));
+    pieces
+}
+
+/// What the connections of one download know about each other.
+struct Siblings {
+    /// How many are running.
+    live: AtomicUsize,
+    /// Chunks of data that all of them together have received.
+    chunks: AtomicU64,
+}
+
+/// A connection that is silent for this long while others receive data has a
+/// problem of its own, and a new one is tried. Doubles with every silent try
+/// in a row: some servers need long to reach a far part of a file.
+const SILENT_LIMIT: Duration = Duration::from_secs(10);
+
+/// When all of them are silent it is the network or a busy server, which a new
+/// connection wouldn't change. A download that stops halfway gets this long.
+const STALL_LIMIT: Duration = Duration::from_secs(60);
+
+impl Siblings {
+    fn new() -> Self {
+        Siblings {
+            live: AtomicUsize::new(0),
+            chunks: AtomicU64::new(0),
+        }
+    }
+
+    fn received(&self) {
+        self.chunks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Waits for `answer`, but not on a connection that went silent: None once
+    /// the others have received data for as long as `patience`, and after
+    /// `at_most` anyway.
+    ///
+    /// Time counts only while they get a chunk each, on average. When many
+    /// connections share a slow line, a healthy one waits long for its turn,
+    /// and replacing it would throw away the chunk that is on its way.
+    async fn unless_silent<T>(
+        &self,
+        answer: impl Future<Output = T>,
+        patience: Duration,
+        at_most: Option<Duration>,
+    ) -> Option<T> {
+        const LOOKS: u32 = 10;
+        let since = Instant::now();
+        let mut chunks = self.chunks.load(Ordering::Relaxed);
+        let mut silent_looks = 0;
+        tokio::pin!(answer);
+        loop {
+            tokio::select! {
+                biased;
+                a = &mut answer => return Some(a),
+                _ = tokio::time::sleep(patience / LOOKS) => {}
+            }
+            let before = std::mem::replace(&mut chunks, self.chunks.load(Ordering::Relaxed));
+            if chunks - before >= self.live.load(Ordering::SeqCst) as u64 {
+                silent_looks += 1;
+            }
+            if silent_looks == LOOKS || at_most.is_some_and(|m| since.elapsed() >= m) {
+                return None;
+            }
+        }
+    }
+}
 
 /// Hard cap on how many segments a download may fan out to over its
 /// lifetime - bounds the persisted layout and the UI. Re-splitting stops on
@@ -2538,16 +2828,7 @@ async fn flush_segment<W: AsyncWrite + Unpin>(
         .await
         .map_err(|e| format!("segment {index}: flush failed: {e}"))?;
     *durable = written;
-    // A re-split can shrink this segment below bytes already written. Publish
-    // no more than the range length so the summed progress never counts those
-    // bytes twice, once here and once in the segment that took over the tail.
-    let range_len = cell
-        .end
-        .load(Ordering::Relaxed)
-        .saturating_add(1)
-        .saturating_sub(cell.start);
-    cell.downloaded
-        .store(written.min(range_len), Ordering::Relaxed);
+    cell.publish(written);
     Ok(())
 }
 
@@ -2567,8 +2848,9 @@ async fn download_segment(
     wants_file: bool,
     if_range: Option<String>,
     request_headers: Arc<Vec<(String, String)>>,
-    // Connections of this download currently running, this one included.
-    live: Arc<std::sync::atomic::AtomicUsize>,
+    siblings: Arc<Siblings>,
+    // Start on a new connection, not on one that is free.
+    fresh: bool,
 ) -> Result<(), String> {
     // The owned range can shrink while this runs (re-splitting donates this
     // segment's tail to a freed connection), so the target length is re-read
@@ -2587,8 +2869,11 @@ async fn download_segment(
     }
 
     // This connection's own client: see `Clients`.
-    let mut client = clients.take(&host)?;
+    let mut client = if fresh { clients.fresh()? } else { clients.take(&host)? };
     let mut attempts: u32 = 0;
+    let patience = |attempts: u32| {
+        (SILENT_LIMIT * 2u32.pow(attempts.saturating_sub(1).min(3))).min(STALL_LIMIT)
+    };
     // Set when a 503/429 said how long to wait; replaces the backoff once.
     let mut server_wait: Option<Duration> = None;
     'attempt: loop {
@@ -2633,7 +2918,15 @@ async fn download_segment(
 
         let resp = tokio::select! {
             _ = token.cancelled() => return Ok(()),
-            r = req.send() => r,
+            r = siblings.unless_silent(req.send(), patience(attempts), None) => r,
+        };
+        let Some(resp) = resp else {
+            crate::diag::log(&format!("no answer, trying a new connection host={host}"));
+            client = clients.fresh()?;
+            if attempts >= 4 {
+                return Err(format!("segment {index}: connection stalled"));
+            }
+            continue 'attempt;
         };
         if let Ok(r) = &resp {
             let s = r.status();
@@ -2643,7 +2936,7 @@ async fn download_segment(
                 // Refused while other connections are downloading: the host
                 // caps connections (#74). Retire now so the monitor learns
                 // the limit, rather than knocking until a slot frees up.
-                if supports_ranges && live.load(Ordering::SeqCst) > 1 {
+                if supports_ranges && siblings.live.load(Ordering::SeqCst) > 1 {
                     return Err(format!("segment {index}: connection refused ({s})"));
                 }
                 server_wait = r
@@ -2697,12 +2990,13 @@ async fn download_segment(
                     flush_segment(&mut file, &cell, &mut durable, done, index).await?;
                     return Ok(());
                 }
-                c = tokio::time::timeout(Duration::from_secs(60), resp.chunk()) => c,
+                c = siblings.unless_silent(resp.chunk(), patience(attempts), Some(STALL_LIMIT)) => c,
             };
             let chunk = match chunk {
-                Err(_) => {
-                    // Stalled for 60s - retry from the current offset. Flush
+                None => {
+                    // Gone silent - retry from the current offset. Flush
                     // first so the retry request starts at bytes we kept.
+                    crate::diag::log(&format!("silent, trying a new connection host={host}"));
                     flush_segment(&mut file, &cell, &mut durable, done, index).await?;
                     // Over HTTP/2 the retry would go out on the silent
                     // connection again; a fresh client opens a new one.
@@ -2712,17 +3006,18 @@ async fn download_segment(
                     }
                     continue 'attempt;
                 }
-                Ok(Err(e)) => {
+                Some(Err(e)) => {
                     flush_segment(&mut file, &cell, &mut durable, done, index).await?;
                     if attempts >= 4 {
                         return Err(format!("segment {index}: {e}"));
                     }
                     continue 'attempt;
                 }
-                Ok(Ok(c)) => c,
+                Some(Ok(c)) => c,
             };
             match chunk {
                 Some(bytes) => {
+                    siblings.received();
                     if std::mem::take(&mut check_page) && looks_like_html(&bytes) {
                         return Err(format!("segment {index}: {WEB_PAGE_ERROR}"));
                     }
@@ -3520,6 +3815,147 @@ mod tests {
         assert_eq!(filename_from_url("https://x.com"), "download");
         assert_eq!(filename_from_url("https://x.com?file=a.zip"), "download");
         assert_eq!(filename_from_url("https://x.com/a.zip"), "a.zip");
+    }
+
+    fn piece(start: u64, end: u64) -> Arc<SegCell> {
+        Arc::new(SegCell {
+            start,
+            end: AtomicU64::new(end),
+            downloaded: AtomicU64::new(0),
+        })
+    }
+
+    /// A connection that got `gained` bytes while it was watched.
+    fn watched(
+        cell: &Arc<SegCell>,
+        helps: Option<&Arc<SegCell>>,
+        gained: u64,
+        over: Duration,
+    ) -> Worker {
+        let mut w = Worker::new(cell.clone(), helps.cloned(), CancellationToken::new());
+        cell.publish(gained);
+        w.look(Instant::now() + over);
+        w
+    }
+
+    #[test]
+    fn only_pieces_that_hold_up_the_end_get_help() {
+        const KB: u64 = 1024;
+        let usual = 100.0 * KB as f64;
+        let window = SPEED_WINDOW;
+        let healthy = piece(0, 500 * KB - 1);
+        let nearly_done = piece(1000 * KB, 1018 * KB - 1);
+        let silent = piece(2000 * KB, 2100 * KB - 1);
+        let slow = piece(3000 * KB, 3400 * KB - 1);
+        let new = piece(4000 * KB, 4400 * KB - 1);
+        let too_big = piece(5000 * KB, 9000 * KB - 1);
+        let mut workers = HashMap::from([
+            (9, watched(&too_big, None, 0, window)),
+            (0, watched(&healthy, None, 200 * KB, window)),
+            (1, watched(&nearly_done, None, 10 * KB, window)),
+            (2, watched(&silent, None, 0, window)),
+            (3, watched(&slow, None, 20 * KB, window)),
+            (4, watched(&new, None, 0, window / 2)),
+        ]);
+        let starts = |workers: &HashMap<usize, Worker>| -> Vec<(u64, usize)> {
+            held_up(workers, usual).iter().map(|(p, n)| (p.start / KB, *n)).collect()
+        };
+        assert_eq!(starts(&workers), [(3000, 1), (2000, 1)]);
+
+        // Help that is quick is enough, slow help is not.
+        let quick = Arc::new(slow.rest());
+        workers.insert(5, watched(&quick, Some(&slow), 150 * KB, window));
+        let lame = Arc::new(silent.rest());
+        workers.insert(6, watched(&lame, Some(&silent), 0, window));
+        assert_eq!(starts(&workers), [(2000, 2)]);
+
+        // There is an end to it.
+        let lame_too = Arc::new(silent.rest());
+        workers.insert(7, watched(&lame_too, Some(&silent), 0, window));
+        assert!(starts(&workers).is_empty());
+    }
+
+    #[test]
+    fn a_meter_forgets_how_fast_it_was_before() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut meter = Meter::new(0);
+        meter.look(at(20), 200_000); // 10 KB/s, then the line gets slower
+        meter.look(at(25), 205_000);
+        meter.look(at(30), 210_000);
+        assert_eq!(meter.speed(LATELY), (1000.0, LATELY));
+        assert_eq!(meter.speed(LATELY * 2), (1000.0, LATELY * 2));
+
+        // Asked for more than it has seen, it takes what it has.
+        let (speed, over) = meter.speed(Duration::from_secs(50));
+        assert!((6990.0..7010.0).contains(&speed), "{speed}");
+        assert!(over <= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn at_a_low_speed_it_takes_longer_to_call_a_connection_slow() {
+        let secs = Duration::from_secs;
+        let usual = 4.0 * 1024.0; // one chunk every four seconds
+        let cell = piece(0, 1 << 20);
+        assert!(!watched(&cell, None, 0, secs(10)).is_slow(usual));
+        assert!(watched(&cell, None, 0, secs(40)).is_slow(usual));
+        assert!(!watched(&cell, None, 160 * 1024, secs(40)).is_slow(usual));
+    }
+
+    #[test]
+    fn what_a_helper_fetched_counts_for_the_piece() {
+        let slow = piece(1000, 1999);
+        slow.publish(100);
+        let cell = Arc::new(slow.rest());
+        assert_eq!((cell.start, cell.left()), (1100, 900));
+        let helper = Worker::new(cell.clone(), Some(slow.clone()), CancellationToken::new());
+        assert!(helper.is_on(&slow));
+
+        cell.publish(400);
+        helper.credit();
+        assert_eq!(slow.left(), 500);
+        // The slow connection is behind by now; that takes nothing away.
+        slow.publish(150);
+        assert_eq!(slow.left(), 500);
+        cell.publish(900);
+        helper.credit();
+        assert_eq!(slow.left(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_silent_connection_is_only_given_up_while_others_receive() {
+        let ms = Duration::from_millis;
+        let never = std::future::pending::<()>;
+        let siblings = Arc::new(Siblings::new());
+        siblings.live.store(2, Ordering::SeqCst);
+
+        assert_eq!(siblings.unless_silent(async { 7 }, ms(50), None).await, Some(7));
+
+        // Nobody receives: that's the network, so keep waiting...
+        let waiting = siblings.unless_silent(never(), ms(50), None);
+        assert!(tokio::time::timeout(ms(400), waiting).await.is_err());
+        // ...unless there is a limit to it.
+        let limited = siblings.unless_silent(never(), ms(50), Some(ms(100)));
+        assert!(tokio::time::timeout(ms(5000), limited).await.unwrap().is_none());
+
+        // The others do receive data, but it is little for so many of them: a
+        // slow line, where a healthy connection waits long for its turn.
+        let busy = siblings.clone();
+        let others = tokio::spawn(async move {
+            loop {
+                (0..10).for_each(|_| busy.received());
+                tokio::time::sleep(ms(5)).await;
+            }
+        });
+        siblings.live.store(10_000, Ordering::SeqCst);
+        let waiting = siblings.unless_silent(never(), ms(300), None);
+        assert!(tokio::time::timeout(ms(900), waiting).await.is_err());
+
+        // Plenty for everyone, except for this connection.
+        siblings.live.store(2, Ordering::SeqCst);
+        let silent = siblings.unless_silent(never(), ms(300), None);
+        assert!(tokio::time::timeout(ms(5000), silent).await.unwrap().is_none());
+        others.abort();
     }
 
     #[test]
