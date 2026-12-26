@@ -146,6 +146,59 @@ fn pairing_message(origin: &str) -> String {
     )
 }
 
+const PAIR_TITLE: &str = "Pair browser extension";
+
+/// Show the pairing prompt and wait for the answer. Only a click on Allow
+/// counts as yes. Windows is asked directly because the dialog plugin always
+/// preselects the first button, so a stray Enter would allow it. Swapping its
+/// buttons is no way out: it reports closing the window as the second one.
+#[cfg(windows)]
+fn ask_to_pair(_app: &AppHandle, message: &str) -> bool {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::UI::Controls::{
+        TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TASKDIALOG_BUTTON,
+        TDF_ALLOW_DIALOG_CANCELLATION, TDF_SIZE_TO_CONTENT, TD_INFORMATION_ICON, TD_WARNING_ICON,
+    };
+    const ALLOW: i32 = 1000;
+    const DENY: i32 = 1001;
+
+    let title = HSTRING::from(PAIR_TITLE);
+    let text = HSTRING::from(message);
+    let icon = if message.starts_with("WARNING") { TD_WARNING_ICON } else { TD_INFORMATION_ICON };
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: ALLOW, pszButtonText: w!("Allow") },
+        TASKDIALOG_BUTTON { nButtonID: DENY, pszButtonText: w!("Deny") },
+    ];
+    let config = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT,
+        pszWindowTitle: PCWSTR(title.as_ptr()),
+        Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: icon },
+        pszContent: PCWSTR(text.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: DENY,
+        ..Default::default()
+    };
+    let mut pressed = 0;
+    // SAFETY: the texts and buttons that `config` points to outlive the call.
+    let shown = unsafe { TaskDialogIndirect(&config, Some(&mut pressed), None, None) };
+    shown.is_ok() && pressed == ALLOW
+}
+
+#[cfg(not(windows))]
+fn ask_to_pair(app: &AppHandle, message: &str) -> bool {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    app.dialog()
+        .message(message)
+        .title(PAIR_TITLE)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Allow".to_string(),
+            "Deny".to_string(),
+        ))
+        .blocking_show()
+}
+
 /// Whether a Host header names this machine. A web page can point its own
 /// domain at 127.0.0.1 (DNS rebinding) and then read our replies as
 /// same-origin, but the browser still sends that domain as the Host.
@@ -276,20 +329,9 @@ async fn handle_conn(mut stream: TcpStream, app: AppHandle) -> std::io::Result<(
             }
             let dialog_app = app.clone();
             let message = pairing_message(&origin);
-            let allowed = tokio::task::spawn_blocking(move || {
-                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
-                dialog_app
-                    .dialog()
-                    .message(message)
-                    .title("Pair browser extension")
-                    .buttons(MessageDialogButtons::OkCancelCustom(
-                        "Allow".to_string(),
-                        "Deny".to_string(),
-                    ))
-                    .blocking_show()
-            })
-            .await
-            .unwrap_or(false);
+            let allowed = tokio::task::spawn_blocking(move || ask_to_pair(&dialog_app, &message))
+                .await
+                .unwrap_or(false);
             PAIRING.store(false, Ordering::SeqCst);
             if !allowed {
                 return respond(&mut stream, 403, r#"{"ok":false,"error":"denied"}"#, cors).await;
