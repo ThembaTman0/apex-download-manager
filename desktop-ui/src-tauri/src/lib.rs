@@ -10,7 +10,8 @@ mod pin_icon;
 mod secret;
 mod ytdlp;
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::window::{ProgressBarState, ProgressBarStatus};
@@ -19,11 +20,18 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use engine::DownloadManager;
 
+/// Set when something asked for the main window before it existed. Creating it
+/// can take a few seconds (`create_main_window`), and a launch in that time
+/// must still bring the window up, even if Apex was started hidden.
+static SHOW_WHEN_READY: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+    } else {
+        SHOW_WHEN_READY.store(true, Ordering::Relaxed);
     }
 }
 
@@ -290,8 +298,9 @@ pub(crate) fn starts_hidden<S: AsRef<str>>(args: &[S]) -> bool {
         .any(|a| matches!(a.as_ref(), "--autostart" | "--minimized"))
 }
 
+/// Whether the window stays in the tray once it is ready.
 pub(crate) fn launched_hidden() -> bool {
-    starts_hidden(&std::env::args().collect::<Vec<_>>())
+    starts_hidden(&std::env::args().collect::<Vec<_>>()) && !SHOW_WHEN_READY.load(Ordering::Relaxed)
 }
 
 const HELP: &str = "\
@@ -350,6 +359,43 @@ pub(crate) fn data_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Str
         return Ok(dir);
     }
     app.path().app_data_dir().map_err(|e| e.to_string())
+}
+
+/// How long to keep trying to create the main window while WebView2's data
+/// folder is still in use. On a busy PC, force-closed WebView2 processes took
+/// up to 12 seconds to let go of it.
+const WEBVIEW_BUSY_WAIT: Duration = Duration::from_secs(30);
+
+/// WebView2's error while another browser process holds its data folder
+/// (ERROR_BUSY). Recognised by its code in the text: the error's own type
+/// comes from a crate Tauri doesn't re-export.
+fn webview_folder_busy(error: &str) -> bool {
+    cfg!(windows) && error.to_ascii_lowercase().contains("0x800700aa")
+}
+
+/// Create the main window described in tauri.conf.json. It has `"create": false`
+/// there because Tauri would otherwise build it before `setup` and panic if
+/// that fails. Started right after the last Apex was force-closed, WebView2
+/// can refuse for a few seconds while the old processes finish closing, so
+/// wait for them. Any other error is returned at once.
+///
+/// Returns how long it had to wait, or `None` when the first try worked.
+fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<Option<Duration>> {
+    let config = &app.config().app.windows[0];
+    let started = Instant::now();
+    let mut waited = None;
+    loop {
+        match tauri::WebviewWindowBuilder::from_config(app, config)?.build() {
+            Ok(_) => return Ok(waited),
+            Err(e)
+                if webview_folder_busy(&e.to_string()) && started.elapsed() < WEBVIEW_BUSY_WAIT =>
+            {
+                std::thread::sleep(Duration::from_millis(200));
+                waited = Some(started.elapsed());
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Drives the kill-and-resume test (scripts/crash-resume-test.mjs): the first
@@ -433,9 +479,15 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
+            let waited = create_main_window(app.handle())?;
             let manager = DownloadManager::new(app.handle().clone())
                 .map_err(|e| format!("failed to init download engine: {e}"))?;
             app.manage(manager);
+            if let Some(waited) = waited {
+                diag::log(&format!(
+                    "startup: waited {waited:.1?} for WebView2's data folder"
+                ));
+            }
             // Memory-only jar for browser cookies handed over with /grab.
             app.manage(ytdlp::GrabCookieJar::default());
             // Memory-only headers for streams the extension sniffed.
@@ -691,6 +743,23 @@ mod tests {
         assert!(starts_hidden(&["apex", "--minimized"]));
         assert!(!starts_hidden(&["apex"]));
         assert!(!starts_hidden(&["apex", "--minimize"]));
+    }
+
+    /// Real error texts. Windows translates the message, so only the code counts.
+    #[test]
+    fn only_webview2s_busy_error_is_waited_for() {
+        let error = |code: &str| {
+            format!(
+                "runtime error: failed to create webview: WebView2 error: \
+                 WindowsError(Error {{ code: HRESULT({code}), message: \"...\" }})"
+            )
+        };
+        assert_eq!(webview_folder_busy(&error("0x800700AA")), cfg!(windows));
+        // Folder in use with other settings: waiting would not help.
+        assert!(!webview_folder_busy(&error("0x8007139F")));
+        assert!(!webview_folder_busy(
+            "a window with label `main` already exists"
+        ));
     }
 
     #[test]
