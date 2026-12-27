@@ -180,7 +180,10 @@ export default function App() {
         t instanceof HTMLInputElement ||
         t instanceof HTMLTextAreaElement ||
         t instanceof HTMLSelectElement ||
-        t.isContentEditable
+        t.isContentEditable ||
+        // An open right-click menu has the keyboard: Space there picks an
+        // item and must not also pause the selected download.
+        t.closest?.('[role="menu"]')
       ) {
         return;
       }

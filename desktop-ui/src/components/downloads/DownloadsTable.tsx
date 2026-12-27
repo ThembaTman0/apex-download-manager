@@ -280,7 +280,9 @@ export function DownloadsTable() {
         t instanceof HTMLInputElement ||
         t instanceof HTMLTextAreaElement ||
         t instanceof HTMLSelectElement ||
-        t.isContentEditable
+        t.isContentEditable ||
+        // The arrows move inside an open right-click menu, not in the list.
+        t.closest?.('[role="menu"]')
       ) {
         return;
       }
