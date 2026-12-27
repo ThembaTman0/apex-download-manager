@@ -22,7 +22,7 @@ export type Phase = {
   items: Item[];
 };
 
-export const UPDATED = "26 December 2026";
+export const UPDATED = "27 December 2026";
 
 export const PHASES: Phase[] = [
   {
@@ -116,8 +116,8 @@ export const PHASES: Phase[] = [
   {
     id: "1.2.6",
     title: "1.2.6",
-    when: "Soon",
-    status: "next",
+    when: "27 Dec 2026",
+    status: "shipped",
     summary: "Downloads that finish while you are away, and tighter security.",
     items: [
       { text: "Keep the PC awake while downloading", done: true },
