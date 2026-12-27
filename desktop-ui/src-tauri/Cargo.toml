@@ -52,7 +52,9 @@ tauri-plugin-global-shortcut = "2"
 windows = { version = "0.61", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Console", "Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Power", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = "5"
+# 6.9 or newer: RUSTSEC-2026-0724, one odd message could cut Apex off from the
+# desktop. Runs on Tokio, like the rest of Apex, not on zbus's own runtime.
+zbus = { version = "6.9", default-features = false, features = ["tokio"] }
 
 [profile.release]
 opt-level = "s"

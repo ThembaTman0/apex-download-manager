@@ -114,7 +114,7 @@ mod request {
 #[cfg(target_os = "linux")]
 mod request {
     use std::collections::HashMap;
-    use zbus::zvariant::{OwnedObjectPath, Value};
+    use zbus::{OwnedObjectPath, Variant};
 
     /// From the portal's documentation: 1 log out, 2 switch user, 4 suspend,
     /// 8 idle.
@@ -125,7 +125,7 @@ mod request {
     impl Request {
         pub async fn new() -> Result<Self, String> {
             let bus = zbus::Connection::session().await.map_err(|e| e.to_string())?;
-            let options = HashMap::from([("reason", Value::from("Apex is downloading"))]);
+            let options = HashMap::from([("reason", Variant::from("Apex is downloading"))]);
             let reply = bus
                 .call_method(
                     Some("org.freedesktop.portal.Desktop"),
