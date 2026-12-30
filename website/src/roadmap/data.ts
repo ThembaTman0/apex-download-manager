@@ -22,7 +22,7 @@ export type Phase = {
   items: Item[];
 };
 
-export const UPDATED = "27 December 2026";
+export const UPDATED = "30 December 2026";
 
 export const PHASES: Phase[] = [
   {
@@ -130,14 +130,15 @@ export const PHASES: Phase[] = [
   {
     id: "1.2.7",
     title: "1.2.7",
-    when: "After 1.2.6",
-    status: "next",
+    when: "30 Dec 2026",
+    status: "shipped",
     summary: "Real separate connections, and no long wait at the end.",
     items: [
       { text: "Every connection is a real one, also on HTTP/2 sites", done: true },
       { text: "Free connections take over the last pieces of slow ones", done: true },
       { text: "A connection that goes silent is replaced", done: true },
       { text: "100% is only shown when the file is finished", done: true },
+      { text: "No more crash when starting right after a force-close", done: true },
     ],
   },
   {
